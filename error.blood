@@ -1,0 +1,187 @@
+/// Zero-allocation error taxonomy (`PsdError`), checked arithmetic, alignment,
+/// and fast zero-alloc slice utilities for Adobe Photoshop PSD (v1) and PSB (v2) codecs.
+///
+/// Every error variant is `@derive(Copy, Eq, Show)` so zero-allocation readers,
+/// decoders, and `@budget(max_heap_allocs: 0)` callers stay heap-free on both
+/// success and error paths.
+namespace psd_image
+
+/// Major/sub-section identifiers reported in `PsdError.SectionOutOfBounds`.
+pub const SECTION_FILE_HEADER: u8 = 0u8
+pub const SECTION_COLOR_MODE: u8 = 1u8
+pub const SECTION_IMAGE_RESOURCES: u8 = 2u8
+pub const SECTION_LAYER_MASK: u8 = 3u8
+pub const SECTION_IMAGE_DATA: u8 = 4u8
+pub const SECTION_LAYER_INFO: u8 = 5u8
+pub const SECTION_GLOBAL_MASK: u8 = 6u8
+pub const SECTION_CHANNEL_DATA: u8 = 7u8
+
+/// All recoverable parsing, decoding, compositing, and writing errors for PSD/PSB files.
+@derive(Copy, Eq, Show)
+pub enum PsdError {
+    /// Input buffer ended before the required byte count was available.
+    Truncated { pub needed: u64, pub available: u64 }
+    /// Checked unsigned integer arithmetic overflowed `u64` or format limits.
+    IntegerOverflow
+    /// File header signature did not equal `"8BPS"` (`0x38425053`).
+    InvalidSignature { pub found: u32 }
+    /// File header version was neither `1` (PSD) nor `2` (PSB).
+    InvalidVersion { pub version: u16 }
+    /// File header reserved 6 bytes (offsets `6..12`) were not all zero.
+    InvalidReserved
+    /// Channel count was outside Photoshop's supported range `1..=56`.
+    InvalidChannelCount { pub channel_count: u16 }
+    /// Width or height was `0` or exceeded `30,000` (PSD) / `300,000` (PSB).
+    InvalidDimensions { pub width: u32, pub height: u32 }
+    /// Bit depth was not one of `1`, `8`, `16`, or `32`.
+    InvalidDepth { pub depth: u16 }
+    /// Color mode was not one of `0, 1, 2, 3, 4, 7, 8, 9`.
+    InvalidColorMode { pub color_mode: u16 }
+    /// A major section or sub-section length exceeded the enclosing buffer.
+    SectionOutOfBounds { pub section: u8, pub offset: u64, pub length: u64, pub file_len: u64 }
+    /// Image resource block signature did not equal `"8BIM"` (`0x3842494D`).
+    InvalidResourceSignature { pub found: u32 }
+    /// Image resource block name or data extended past the Image Resources section.
+    InvalidResourceLength { pub offset: u64 }
+    /// Layer info record, channel table, or extra data field was malformed or out of bounds.
+    InvalidLayerInfo { pub offset: u64 }
+    /// Layer blend mode signature did not equal `"8BIM"`.
+    InvalidBlendSignature { pub found: u32 }
+    /// Layer blend mode 4-byte key did not match any Photoshop blend mode.
+    UnknownBlendMode { pub key: u32 }
+    /// Additional Layer Information block signature was neither `"8BIM"` nor `"8B64"`.
+    InvalidAdditionalInfoSignature { pub found: u32 }
+    /// Channel or composite image compression method was outside `0..=3`.
+    InvalidCompression { pub compression: u16 }
+    /// Operation does not support the file's bit depth.
+    UnsupportedDepth { pub depth: u16 }
+    /// Operation does not support the file's color mode.
+    UnsupportedColorMode { pub color_mode: u16 }
+    /// Requested compression method is not supported by this zero-alloc entrypoint.
+    UnsupportedCompression { pub compression: u16 }
+    /// Required image/layer channel was missing.
+    MissingChannel { pub channel_id: i16 }
+    /// Caller-supplied output buffer was too small for the decoded pixels or text.
+    BufferTooSmall { pub needed: u64, pub available: u64 }
+    /// Caller-supplied scratch buffer was too small for row-level decoding.
+    ScratchTooSmall { pub needed: u64, pub available: u64 }
+    /// PackBits RLE stream was truncated or overran the target scanline width.
+    MalformedPackBits { pub offset: u64 }
+    /// Zlib/Deflate stream (compression `2` or `3`) failed decompression or size check.
+    MalformedZip
+    /// Writer received invalid configuration, dimensions, or channel payload sizes.
+    InvalidWriterInput
+    /// Requested layer index was out of range.
+    LayerOutOfBounds { pub index: u32, pub total: u32 }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Checked Arithmetic & Slice Utilities
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { PsdError } {
+    if b > std.u64.MAX - a {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+@inline(always)
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { PsdError } {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        fail .IntegerOverflow
+    }
+    a * b
+}
+
+/// Round `val` up to an even byte boundary (`2`-byte alignment).
+@inline(always)
+pub fn align_up_2(val: u64) -> u64 fails { PsdError } {
+    if (val & 1u64) == 0u64 {
+        val
+    } else {
+        checked_add_u64(val, 1u64)?
+    }
+}
+
+/// Round `val` up to a 4-byte boundary (`4`-byte alignment).
+@inline(always)
+pub fn align_up_4(val: u64) -> u64 fails { PsdError } {
+    let rem: u64 = val & 3u64
+    if rem == 0u64 {
+        val
+    } else {
+        checked_add_u64(val, 4u64 - rem)?
+    }
+}
+
+/// Zero-allocation byte slice equality.
+@inline(always)
+pub fn slice_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Fast zero-alloc byte fill over `dst[0..dst.len()]` using 8-byte word stores.
+@overflow(wrap)
+pub fn fill_bytes_fast(mut dst: [u8], value: u8) {
+    let n: u64 = dst.len()
+    let i: u64 = 0u64
+    if n >= 8u64 {
+        let word: u64 = value.to_u64() * 0x0101_0101_0101_0101u64
+        let end8: u64 = n - 8u64
+        while i <= end8 {
+            std.bytes.store_u64_le_slice(mut dst, i, word)
+            i += 8u64
+        }
+    }
+    while i < n {
+        dst[i] = value
+        i += 1u64
+    }
+}
+
+/// Fast zero-alloc RGBA pixel fill (4-byte packed word store).
+@overflow(wrap)
+pub fn fill_rgba_fast(mut dst: [u8], r: u8, g: u8, b: u8, a: u8) {
+    let n: u64 = dst.len()
+    let px: u32 = r.to_u32()
+        | (g.to_u32() << 8u32)
+        | (b.to_u32() << 16u32)
+        | (a.to_u32() << 24u32)
+    let px2: u64 = px.to_u64() | (px.to_u64() << 32u64)
+    let i: u64 = 0u64
+    if n >= 8u64 {
+        let end8: u64 = n - 8u64
+        while i <= end8 {
+            std.bytes.store_u64_le_slice(mut dst, i, px2)
+            i += 8u64
+        }
+    }
+    if i + 4u64 <= n {
+        std.bytes.store_u32_le_slice(mut dst, i, px)
+    }
+}
+
+/// Build a big-endian 4-byte FourCC key from 4 ASCII bytes.
+@inline(always)
+pub fn fourcc(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    (a.to_u32() << 24u32)
+        | (b.to_u32() << 16u32)
+        | (c.to_u32() << 8u32)
+        | d.to_u32()
+}

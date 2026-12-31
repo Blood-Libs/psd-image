@@ -1,0 +1,2047 @@
+/// Zero-allocation Adobe Photoshop PSD (v1) & PSB (v2) streaming reader (`PsdView`,
+/// `ResourceIter`, `ResourceBlock`, `LayerIter`, `LayerView`, `ChannelInfoIter`,
+/// `AdditionalInfoIter`, `AdditionalInfoBlock`) and fast reusable-buffer pixel decoders
+/// (`decode_rgba_into`, `decode_layer_rgba_into`, `decode_layer_bounds_rgba_into`).
+///
+/// Every view and iterator is `@derive(Copy)` and performs **0 heap allocations** across
+/// header, color mode data, `"8BIM"` image resources, layer records, channel metadata,
+/// `"8BIM"`/`"8B64"` additional layer info, Unicode (`luni`) / Pascal name extraction,
+/// and Raw / PackBits RLE pixel decoding into caller-provided buffers.
+namespace psd_image
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc UTF-16BE -> UTF-8 Helper (for `luni` Unicode Layer Names)
+// ---------------------------------------------------------------------------
+
+/// Write one Unicode scalar `cp` as UTF-8 into `out[pos..]`, returning bytes written.
+@inline(always)
+priv fn encode_utf8_scalar(cp: u32, mut out: [u8], pos: u64) -> u64 fails { PsdError } {
+    let cap: u64 = out.len()
+    if cp < 0x80u32 {
+        if pos + 1u64 > cap {
+            fail .BufferTooSmall { needed: pos + 1u64, available: cap }
+        }
+        out[pos] = cp.to_u8()
+        1u64
+    } else if cp < 0x800u32 {
+        if pos + 2u64 > cap {
+            fail .BufferTooSmall { needed: pos + 2u64, available: cap }
+        }
+        out[pos] = (0xC0u32 | (cp >> 6u32)).to_u8()
+        out[pos + 1u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        2u64
+    } else if cp < 0x10000u32 {
+        if pos + 3u64 > cap {
+            fail .BufferTooSmall { needed: pos + 3u64, available: cap }
+        }
+        out[pos] = (0xE0u32 | (cp >> 12u32)).to_u8()
+        out[pos + 1u64] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+        out[pos + 2u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        3u64
+    } else {
+        if pos + 4u64 > cap {
+            fail .BufferTooSmall { needed: pos + 4u64, available: cap }
+        }
+        out[pos] = (0xF0u32 | (cp >> 18u32)).to_u8()
+        out[pos + 1u64] = (0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8()
+        out[pos + 2u64] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+        out[pos + 3u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        4u64
+    }
+}
+
+/// Zero-allocation UTF-16BE to UTF-8 decoder into caller-owned `out`.
+/// Unpaired surrogates are replaced with U+FFFD (`EF BF BD`).
+pub fn decode_utf16be_into(src: [u8], mut out: [u8]) -> u64 fails { PsdError } {
+    let n: u64 = src.len() & (std.u64.MAX - 1u64)
+    let i: u64 = 0u64
+    let o: u64 = 0u64
+    while i < n {
+        let u: u16 = std.bytes.load_u16_be(src, i)
+        i += 2u64
+        if u >= 0xD800u16 && u <= 0xDBFFu16 {
+            if i + 2u64 <= n {
+                let lo: u16 = std.bytes.load_u16_be(src, i)
+                if lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                    i += 2u64
+                    let cp: u32 = 0x10000u32
+                        + (((u.to_u32() - 0xD800u32) << 10u32) | (lo.to_u32() - 0xDC00u32))
+                    o += encode_utf8_scalar(cp, mut out, o)?
+                } else {
+                    o += encode_utf8_scalar(0xFFFDu32, mut out, o)?
+                }
+            } else {
+                o += encode_utf8_scalar(0xFFFDu32, mut out, o)?
+            }
+        } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+            o += encode_utf8_scalar(0xFFFDu32, mut out, o)?
+        } else {
+            o += encode_utf8_scalar(u.to_u32(), mut out, o)?
+        }
+    }
+    o
+}
+
+// ---------------------------------------------------------------------------
+// Image Resources Section Iterator (`"8BIM"`)
+// ---------------------------------------------------------------------------
+
+/// Zero-copy view of one `"8BIM"` Image Resource Block.
+@derive(Copy, Eq)
+pub struct ResourceBlock {
+    /// Unique Photoshop resource identifier (e.g. `1005` Resolution, `1039` ICC, `1050` Slices).
+    pub resource_id: u16
+    /// Raw Pascal-string name bytes (excluding length byte and 2-byte alignment pad).
+    pub name: [u8]
+    /// Raw resource payload bytes (exact declared length, excluding trailing even-alignment pad).
+    pub data: [u8]
+}
+
+/// Zero-allocation `@derive(Copy)` streaming iterator over `"8BIM"` Image Resource blocks.
+@derive(Copy, Eq)
+pub struct ResourceIter {
+    priv buf: [u8]
+    priv pos: u64
+}
+
+/// Parse the next `"8BIM"` resource block from `buf` starting at `pos`, advancing `pos`.
+/// Returned slices borrow `buf` directly (never a local iterator).
+priv fn parse_next_resource(buf: [u8], mut pos: u64) -> Option<ResourceBlock> fails { PsdError } {
+    let n: u64 = buf.len()
+    if pos >= n {
+        return .None
+    }
+    // Minimum block: 4B "8BIM" + 2B id + 2B padded pascal name + 4B data_len = 12B
+    if n - pos < 12u64 {
+        fail .InvalidResourceLength { offset: pos }
+    }
+    let sig: u32 = std.bytes.load_u32_be(buf, pos)
+    if sig != SIG_8BIM {
+        fail .InvalidResourceSignature { found: sig }
+    }
+    let resource_id: u16 = std.bytes.load_u16_be(buf, pos + 4u64)
+    let name_len: u64 = buf[pos + 6u64].to_u64()
+    // Pascal string padded to even total length (1 + name_len rounded up to multiple of 2)
+    let name_total: u64 = align_up_2(1u64 + name_len)?
+    let after_name: u64 = checked_add_u64(pos + 6u64, name_total)?
+    if after_name > n || n - after_name < 4u64 {
+        fail .InvalidResourceLength { offset: pos }
+    }
+    let name: [u8] = buf[pos + 7u64..pos + 7u64 + name_len]
+    let data_len: u64 = std.bytes.load_u32_be(buf, after_name).to_u64()
+    let data_start: u64 = after_name + 4u64
+    let data_end: u64 = checked_add_u64(data_start, data_len)?
+    let padded_len: u64 = align_up_2(data_len)?
+    let next_pos: u64 = checked_add_u64(data_start, padded_len)?
+    if data_end > n {
+        fail .InvalidResourceLength { offset: pos }
+    }
+    // Some writers omit the trailing pad byte on the very last block if section len == data_end
+    pos = if next_pos <= n { next_pos } else { data_end }
+    .Some(ResourceBlock {
+        resource_id,
+        name,
+        data: buf[data_start..data_end],
+    })
+}
+
+/// Yield the next `"8BIM"` resource block, or `.None` at end of the Image Resources section.
+pub fn ResourceIter.next(mut it: ResourceIter) -> Option<ResourceBlock> fails { PsdError } {
+    let p: u64 = it.pos
+    let res: Option<ResourceBlock> = parse_next_resource(it.buf, mut p)?
+    it.pos = p
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Additional Layer Information Iterator (`"8BIM"` / `"8B64"`)
+// ---------------------------------------------------------------------------
+
+/// Zero-copy view of one Additional Layer Information tagged block (`luni`, `lsct`, `lfx2`, `tySh`, etc.).
+@derive(Copy, Eq)
+pub struct AdditionalInfoBlock {
+    /// Block signature (`SIG_8BIM` or `SIG_8B64`).
+    pub signature: u32
+    /// 4-byte big-endian key (e.g. `ALI_LUNI`, `ALI_LSCT`, `ALI_LSDK`, `ALI_LFX2`, `ALI_TYSH`).
+    pub key: u32
+    /// Exact payload slice (excluding trailing alignment padding).
+    pub data: [u8]
+}
+
+/// Zero-allocation `@derive(Copy)` streaming iterator over Additional Layer Information blocks.
+@derive(Copy, Eq)
+pub struct AdditionalInfoIter {
+    priv buf: [u8]
+    priv pos: u64
+    priv is_psb: bool
+    priv pad_align: u64
+}
+
+/// Parse the next Additional Layer Information block from `buf` starting at `pos`, advancing `pos`.
+/// Returned slices borrow `buf` directly (never a local iterator).
+priv fn parse_next_ali(
+    buf: [u8],
+    mut pos: u64,
+    is_psb: bool,
+    pad_align: u64,
+) -> Option<AdditionalInfoBlock> fails { PsdError } {
+    let n: u64 = buf.len()
+    if pos >= n {
+        return .None
+    }
+    // Trailing 1..3 zero pad bytes at end of extra data / global layer section
+    if n - pos < 12u64 {
+        return .None
+    }
+    let sig: u32 = std.bytes.load_u32_be(buf, pos)
+    if sig != SIG_8BIM && sig != SIG_8B64 {
+        // Tolerate trailing zero padding at end of section; reject non-zero garbage
+        let k: u64 = pos
+        while k < n {
+            if buf[k] != 0u8 {
+                fail .InvalidAdditionalInfoSignature { found: sig }
+            }
+            k += 1u64
+        }
+        pos = n
+        return .None
+    }
+    let key: u32 = std.bytes.load_u32_be(buf, pos + 4u64)
+    let len_bytes: u64 = if is_psb && is_psb_long_ali_key(key) { 8u64 } else { 4u64 }
+    let hdr_len: u64 = 8u64 + len_bytes
+    if n - pos < hdr_len {
+        fail .Truncated { needed: hdr_len, available: n - pos }
+    }
+    let data_len: u64 = if len_bytes == 8u64 {
+        std.bytes.load_u64_be(buf, pos + 8u64)
+    } else {
+        std.bytes.load_u32_be(buf, pos + 8u64).to_u64()
+    }
+    let data_start: u64 = pos + hdr_len
+    let data_end: u64 = checked_add_u64(data_start, data_len)?
+    if data_end > n {
+        fail .Truncated { needed: data_len, available: n - data_start }
+    }
+    let data: [u8] = buf[data_start..data_end]
+    // Advance with alignment check: respect pad_align (2 or 4) when next signature aligns
+    let next_pos: u64 = data_end
+    if pad_align > 1u64 {
+        let rem: u64 = data_len % pad_align
+        if rem != 0u64 {
+            let aligned: u64 = checked_add_u64(data_end, pad_align - rem)?
+            if aligned <= n {
+                // If unaligned already begins with 8BIM/8B64 (e.g. odd-length writer), stay unaligned
+                let unaligned_is_sig: bool = if n - data_end >= 4u64 {
+                    let ns: u32 = std.bytes.load_u32_be(buf, data_end)
+                    ns == SIG_8BIM || ns == SIG_8B64
+                } else {
+                    false
+                }
+                if !unaligned_is_sig {
+                    next_pos = aligned
+                }
+            }
+        }
+    }
+    pos = next_pos
+    .Some(AdditionalInfoBlock { signature: sig, key, data })
+}
+
+/// Yield the next Additional Layer Information block, or `.None` when exhausted.
+pub fn AdditionalInfoIter.next(mut it: AdditionalInfoIter) -> Option<AdditionalInfoBlock> fails { PsdError } {
+    let p: u64 = it.pos
+    let res: Option<AdditionalInfoBlock> = parse_next_ali(it.buf, mut p, it.is_psb, it.pad_align)?
+    it.pos = p
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Layer Records, ChannelInfoIter, LayerView & LayerIter
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` iterator over a layer's Channel Information entries.
+@derive(Copy, Eq)
+pub struct ChannelInfoIter {
+    priv raw: [u8]
+    priv idx: u16
+    priv count: u16
+    priv is_psb: bool
+}
+
+/// Yield the next `ChannelInfo` entry for this layer.
+pub fn ChannelInfoIter.next(mut it: ChannelInfoIter) -> Option<ChannelInfo> {
+    if it.idx >= it.count {
+        return .None
+    }
+    let stride: u64 = if it.is_psb { 10u64 } else { 6u64 }
+    let off: u64 = it.idx.to_u64() * stride
+    let raw_id: i16 = std.bytes.load_i16_be(it.raw, off)
+    let data_len: u64 = if it.is_psb {
+        std.bytes.load_u64_be(it.raw, off + 2u64)
+    } else {
+        std.bytes.load_u32_be(it.raw, off + 2u64).to_u64()
+    }
+    it.idx += 1u16
+    .Some(ChannelInfo {
+        channel_id: ChannelId.from_i16(raw_id),
+        raw_id,
+        data_len,
+    })
+}
+
+/// Zero-copy `@derive(Copy)` view of a single PSD/PSB layer yielded by `LayerIter`.
+@derive(Copy, Eq)
+pub struct LayerView {
+    /// Zero-based index in file order (bottom-to-top: `0` is bottom-most layer).
+    pub index: u16
+    /// Layer bounding box top coordinate (inclusive, may be negative).
+    pub top: i32
+    /// Layer bounding box left coordinate (inclusive, may be negative).
+    pub left: i32
+    /// Layer bounding box bottom coordinate (exclusive: `height = bottom - top`).
+    pub bottom: i32
+    /// Layer bounding box right coordinate (exclusive: `width = right - left`).
+    pub right: i32
+    /// Number of channels stored in this layer.
+    pub channel_count: u16
+    /// Parsed Photoshop blend mode.
+    pub blend_mode: BlendMode
+    /// Raw 4-byte big-endian blend mode key.
+    pub blend_mode_key: u32
+    /// Layer opacity (`0` = transparent .. `255` = opaque).
+    pub opacity: u8
+    /// Clipping (`0` = base layer, `1` = non-base clipped to base layer below).
+    pub clipping: u8
+    /// Raw Photoshop layer flags byte (`LAYER_FLAG_*`).
+    pub flags: u8
+    /// Parent document width in pixels.
+    pub psd_width: u32
+    /// Parent document height in pixels.
+    pub psd_height: u32
+    /// `true` if parent file is PSB (version 2).
+    pub is_psb: bool
+    /// Parent document bit depth.
+    pub depth: PsdDepth
+    /// Parent document color mode.
+    pub color_mode: ColorMode
+    /// Raw channel info table (`channel_count * (6 or 10)` bytes).
+    pub channels_raw: [u8]
+    /// Concatenated channel image data slices for all channels of this layer.
+    pub channel_data_raw: [u8]
+    /// Raw Layer Mask / Adjustment Layer Data payload (excluding 4B length prefix).
+    pub mask_data: [u8]
+    /// Raw Layer Blending Ranges payload (excluding 4B length prefix).
+    pub blending_ranges: [u8]
+    /// Raw Pascal-string layer name bytes (excluding length byte and 4B alignment pad).
+    pub pascal_name: [u8]
+    /// Raw Additional Layer Information blocks slice (`"8BIM"`/`"8B64"` entries).
+    pub additional_info_raw: [u8]
+    /// Raw UTF-16BE bytes from `"luni"` block if present (excluding 4B code-unit length).
+    pub unicode_name_utf16be: [u8]
+    /// `true` if a `"luni"` Unicode layer name block was present.
+    pub has_unicode_name: bool
+    /// Parsed `"lsct"` or `"lsdk"` section divider type, if present.
+    pub divider_type: Option<SectionDivider>
+}
+
+/// Width of the layer bounding box (`0` if `right <= left`).
+@inline(always)
+pub fn LayerView.width(l: LayerView) -> u32 {
+    if l.right <= l.left {
+        0u32
+    } else {
+        (l.right.to_i64() - l.left.to_i64()).to_u32()
+    }
+}
+
+/// Height of the layer bounding box (`0` if `bottom <= top`).
+@inline(always)
+pub fn LayerView.height(l: LayerView) -> u32 {
+    if l.bottom <= l.top {
+        0u32
+    } else {
+        (l.bottom.to_i64() - l.top.to_i64()).to_u32()
+    }
+}
+
+/// True if the layer has zero width or zero height.
+@inline(always)
+pub fn LayerView.is_empty(l: LayerView) -> bool {
+    l.right <= l.left || l.bottom <= l.top
+}
+
+/// True if the layer is visible according to the Adobe Photoshop specification
+/// (`(flags & LAYER_FLAG_HIDDEN) == 0`, i.e. bit 1 clear = visible, bit 1 set = hidden).
+@inline(always)
+pub fn LayerView.is_visible(l: LayerView) -> bool {
+    (l.flags & LAYER_FLAG_HIDDEN) == 0u8
+}
+
+/// True if bit 1 (`LAYER_FLAG_HIDDEN`) is set in `flags`.
+@inline(always)
+pub fn LayerView.is_hidden(l: LayerView) -> bool {
+    (l.flags & LAYER_FLAG_HIDDEN) != 0u8
+}
+
+/// True if bit 0 (`LAYER_FLAG_TRANSPARENCY_PROTECTED`) is set in `flags`.
+@inline(always)
+pub fn LayerView.transparency_protected(l: LayerView) -> bool {
+    (l.flags & LAYER_FLAG_TRANSPARENCY_PROTECTED) != 0u8
+}
+
+/// True if bit 2 (`LAYER_FLAG_OBSOLETE`) is set in `flags`.
+@inline(always)
+pub fn LayerView.is_obsolete(l: LayerView) -> bool {
+    (l.flags & LAYER_FLAG_OBSOLETE) != 0u8
+}
+
+/// True if this layer is clipped to the base layer below (`clipping != 0`).
+@inline(always)
+pub fn LayerView.is_clipped(l: LayerView) -> bool {
+    l.clipping != 0u8
+}
+
+/// True if this layer record is a group folder start or end marker (`lsct`/`lsdk`).
+@inline(always)
+pub fn LayerView.is_group_marker(l: LayerView) -> bool {
+    match l.divider_type {
+        .Some(.OpenFolder) | .Some(.ClosedFolder) | .Some(.BoundingSection) => true,
+        _ => false,
+    }
+}
+
+/// Zero-alloc iterator over this layer's `ChannelInfo` entries.
+@inline(always)
+pub fn LayerView.channels(l: LayerView) -> ChannelInfoIter {
+    ChannelInfoIter {
+        raw: l.channels_raw,
+        idx: 0u16,
+        count: l.channel_count,
+        is_psb: l.is_psb,
+    }
+}
+
+/// O(1) lookup of channel metadata at index `idx`.
+@inline(always)
+pub fn LayerView.channel_at(l: LayerView, idx: u16) -> Option<ChannelInfo> {
+    if idx >= l.channel_count {
+        return .None
+    }
+    let stride: u64 = if l.is_psb { 10u64 } else { 6u64 }
+    let off: u64 = idx.to_u64() * stride
+    let raw_id: i16 = std.bytes.load_i16_be(l.channels_raw, off)
+    let data_len: u64 = if l.is_psb {
+        std.bytes.load_u64_be(l.channels_raw, off + 2u64)
+    } else {
+        std.bytes.load_u32_be(l.channels_raw, off + 2u64).to_u64()
+    }
+    .Some(ChannelInfo {
+        channel_id: ChannelId.from_i16(raw_id),
+        raw_id,
+        data_len,
+    })
+}
+
+/// Locate the raw channel image data slice (2-byte compression header + payload) for `target`.
+pub fn LayerView.find_channel_slice(l: LayerView, target: ChannelId) -> Option<[u8]> {
+    let target_raw: i16 = target.to_i16()
+    let stride: u64 = if l.is_psb { 10u64 } else { 6u64 }
+    let offset: u64 = 0u64
+    let i: u16 = 0u16
+    while i < l.channel_count {
+        let info_off: u64 = i.to_u64() * stride
+        let raw_id: i16 = std.bytes.load_i16_be(l.channels_raw, info_off)
+        let ch_len: u64 = if l.is_psb {
+            std.bytes.load_u64_be(l.channels_raw, info_off + 2u64)
+        } else {
+            std.bytes.load_u32_be(l.channels_raw, info_off + 2u64).to_u64()
+        }
+        if raw_id == target_raw {
+            if offset <= l.channel_data_raw.len() && ch_len <= l.channel_data_raw.len() - offset {
+                return .Some(l.channel_data_raw[offset..offset + ch_len])
+            }
+            return .None
+        }
+        if ch_len > l.channel_data_raw.len() - offset {
+            return .None
+        }
+        offset += ch_len
+        i += 1u16
+    }
+    .None
+}
+
+/// Return the compression method of channel `target`, if present.
+pub fn LayerView.channel_compression(l: LayerView, target: ChannelId) -> Option<Compression> fails { PsdError } {
+    let .Some(sl) = l.find_channel_slice(target) else { return .None }
+    if sl.len() < 2u64 {
+        fail .Truncated { needed: 2u64, available: sl.len() }
+    }
+    let raw_c: u16 = std.bytes.load_u16_be(sl, 0u64)
+    let .Some(c) = Compression.from_u16(raw_c) else {
+        fail .InvalidCompression { compression: raw_c }
+    }
+    .Some(c)
+}
+
+/// Zero-alloc iterator over this layer's Additional Layer Information blocks (`"8BIM"` / `"8B64"`).
+@inline(always)
+pub fn LayerView.additional_info(l: LayerView) -> AdditionalInfoIter {
+    AdditionalInfoIter {
+        buf: l.additional_info_raw,
+        pos: 0u64,
+        is_psb: l.is_psb,
+        pad_align: 2u64,
+    }
+}
+
+/// Find the first Additional Layer Information block with 4-byte key `key` (e.g. `ALI_LFX2`, `ALI_TYSH`).
+pub fn LayerView.find_additional_info(l: LayerView, key: u32) -> Option<[u8]> fails { PsdError } {
+    let p: u64 = 0u64
+    loop {
+        let .Some(blk) = parse_next_ali(l.additional_info_raw, mut p, l.is_psb, 2u64)? else { break }
+        if blk.key == key {
+            return .Some(blk.data)
+        }
+    }
+    .None
+}
+
+/// Zero-allocation extraction of the layer's UTF-8 name into `out`.
+/// Uses `"luni"` Unicode name if present (decoded from UTF-16BE), else copies `pascal_name`.
+/// Returns the number of UTF-8 bytes written.
+pub fn LayerView.name_utf8_into(l: LayerView, mut out: [u8]) -> u64 fails { PsdError } {
+    if l.has_unicode_name {
+        decode_utf16be_into(l.unicode_name_utf16be, mut out)?
+    } else {
+        let n: u64 = l.pascal_name.len()
+        if n > out.len() {
+            fail .BufferTooSmall { needed: n, available: out.len() }
+        }
+        let _ = std.slice.copy_bytes(mut out[0u64..n], l.pascal_name)
+        n
+    }
+}
+
+/// Convenience allocating helper returning the layer's UTF-8 `str` name (`luni` or Pascal fallback).
+pub fn LayerView.name_utf8(l: LayerView) -> str fails { PsdError } {
+    let cap: u64 = if l.has_unicode_name {
+        // Max 3 UTF-8 bytes per UTF-16 code unit (2 bytes -> at most 3 bytes, or 4->4 for surrogate pair)
+        checked_add_u64(l.unicode_name_utf16be.len(), l.unicode_name_utf16be.len())?
+    } else {
+        l.pascal_name.len()
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(if cap == 0u64 { 1u64 } else { cap }, 0u8)
+    let buf_s: [u8] = buf.view_of_mut()
+    let written: u64 = l.name_utf8_into(mut buf_s)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(written)
+    out.push_bytes(buf.view_of()[0u64..written])
+    out.into_str_lossy()
+}
+
+/// Parsed metadata for the Layer & Mask Information Section.
+@derive(Copy, Eq)
+pub struct LayerSectionMeta {
+    /// Raw layer info slice starting at `layer_count: i16` (empty if no layers).
+    pub layer_info_body: [u8]
+    /// Number of layer records (`abs(raw_layer_count)`).
+    pub layer_count: u16
+    /// `true` if `raw_layer_count < 0` (first alpha channel in composite is merged transparency).
+    pub merged_has_alpha: bool
+    /// Byte offset inside `layer_info_body` where the first layer's channel image data starts.
+    pub channel_data_offset: u64
+    /// Optional Global Layer Mask Info payload slice (empty if absent).
+    pub global_mask_raw: [u8]
+    /// Global Additional Layer Information blocks slice following Global Layer Mask Info.
+    pub global_additional_info_raw: [u8]
+}
+
+/// Zero-allocation `@derive(Copy)` streaming iterator over all layer records (bottom-to-top file order).
+@derive(Copy, Eq)
+pub struct LayerIter {
+    priv body: [u8]
+    priv rec_pos: u64
+    priv chan_pos: u64
+    priv idx: u16
+    priv count: u16
+    priv psd_width: u32
+    priv psd_height: u32
+    priv is_psb: bool
+    priv depth: PsdDepth
+    priv color_mode: ColorMode
+}
+
+/// Remaining layer count in this iterator.
+@inline(always)
+pub fn LayerIter.remaining(it: LayerIter) -> u16 {
+    it.count - it.idx
+}
+
+/// Yield the next `LayerView` in file order (bottom-to-top), with 0 heap allocations.
+pub fn LayerIter.next(mut it: LayerIter) -> Option<LayerView> fails { PsdError } {
+    if it.idx >= it.count {
+        return .None
+    }
+    let body: [u8] = it.body
+    let blen: u64 = body.len()
+    let pos: u64 = it.rec_pos
+
+    // Fixed header before channel table: 16B rect + 2B channel_count = 18B
+    if pos > blen || blen - pos < 18u64 {
+        fail .InvalidLayerInfo { offset: pos }
+    }
+    let top: i32 = std.bytes.load_i32_be(body, pos)
+    let left: i32 = std.bytes.load_i32_be(body, pos + 4u64)
+    let bottom: i32 = std.bytes.load_i32_be(body, pos + 8u64)
+    let right: i32 = std.bytes.load_i32_be(body, pos + 12u64)
+    let channel_count: u16 = std.bytes.load_u16_be(body, pos + 16u64)
+    pos += 18u64
+
+    let ch_stride: u64 = if it.is_psb { 10u64 } else { 6u64 }
+    let ch_table_bytes: u64 = checked_mul_u64(channel_count.to_u64(), ch_stride)?
+    if ch_table_bytes > blen - pos {
+        fail .InvalidLayerInfo { offset: pos }
+    }
+    let channels_raw: [u8] = body[pos..pos + ch_table_bytes]
+
+    // Sum channel data lengths to slice exact channel image data region
+    let total_ch_data: u64 = 0u64
+    let ci: u16 = 0u16
+    while ci < channel_count {
+        let off: u64 = ci.to_u64() * ch_stride
+        let clen: u64 = if it.is_psb {
+            std.bytes.load_u64_be(channels_raw, off + 2u64)
+        } else {
+            std.bytes.load_u32_be(channels_raw, off + 2u64).to_u64()
+        }
+        total_ch_data = checked_add_u64(total_ch_data, clen)?
+        ci += 1u16
+    }
+    pos += ch_table_bytes
+
+    // Blend signature (4) + blend key (4) + opacity (1) + clipping (1) + flags (1) + filler (1) + extra_len (4) = 16B
+    if blen - pos < 16u64 {
+        fail .InvalidLayerInfo { offset: pos }
+    }
+    let blend_sig: u32 = std.bytes.load_u32_be(body, pos)
+    if blend_sig != SIG_8BIM {
+        fail .InvalidBlendSignature { found: blend_sig }
+    }
+    let blend_mode_key: u32 = std.bytes.load_u32_be(body, pos + 4u64)
+    let .Some(blend_mode) = BlendMode.from_key(blend_mode_key) else {
+        fail .UnknownBlendMode { key: blend_mode_key }
+    }
+    let opacity: u8 = body[pos + 8u64]
+    let clipping: u8 = body[pos + 9u64]
+    let flags: u8 = body[pos + 10u64]
+    let extra_len: u64 = std.bytes.load_u32_be(body, pos + 12u64).to_u64()
+    pos += 16u64
+
+    if extra_len > blen - pos {
+        fail .InvalidLayerInfo { offset: pos }
+    }
+    let extra: [u8] = body[pos..pos + extra_len]
+    let next_rec_pos: u64 = pos + extra_len
+
+    // Parse extra data: mask data + blending ranges + 4B-aligned Pascal name + additional layer info
+    let ep: u64 = 0u64
+    if extra_len < 4u64 {
+        fail .InvalidLayerInfo { offset: pos }
+    }
+    let mask_len: u64 = std.bytes.load_u32_be(extra, ep).to_u64()
+    ep += 4u64
+    if mask_len > extra_len - ep {
+        fail .InvalidLayerInfo { offset: pos + ep }
+    }
+    let mask_data: [u8] = extra[ep..ep + mask_len]
+    ep += mask_len
+
+    if extra_len - ep < 4u64 {
+        fail .InvalidLayerInfo { offset: pos + ep }
+    }
+    let blend_ranges_len: u64 = std.bytes.load_u32_be(extra, ep).to_u64()
+    ep += 4u64
+    if blend_ranges_len > extra_len - ep {
+        fail .InvalidLayerInfo { offset: pos + ep }
+    }
+    let blending_ranges: [u8] = extra[ep..ep + blend_ranges_len]
+    ep += blend_ranges_len
+
+    if extra_len - ep < 1u64 {
+        fail .InvalidLayerInfo { offset: pos + ep }
+    }
+    let name_len: u64 = extra[ep].to_u64()
+    let name_padded: u64 = align_up_4(1u64 + name_len)?
+    if name_padded > extra_len - ep {
+        fail .InvalidLayerInfo { offset: pos + ep }
+    }
+    let pascal_name: [u8] = extra[ep + 1u64..ep + 1u64 + name_len]
+    ep += name_padded
+
+    let additional_info_raw: [u8] = extra[ep..extra_len]
+
+    // Scan additional layer info for `luni` (Unicode name) and `lsct`/`lsdk` (section divider)
+    let unicode_name_utf16be: [u8] = []
+    let has_unicode_name: bool = false
+    let divider_type: Option<SectionDivider> = .None
+    let ap: u64 = 0u64
+    loop {
+        let .Some(blk) = parse_next_ali(additional_info_raw, mut ap, it.is_psb, 2u64)? else { break }
+        if blk.key == ALI_LUNI {
+            if blk.data.len() >= 4u64 {
+                let char_count: u64 = std.bytes.load_u32_be(blk.data, 0u64).to_u64()
+                let u16_bytes: u64 = checked_mul_u64(char_count, 2u64)?
+                if u16_bytes <= blk.data.len() - 4u64 {
+                    // Trim a single trailing NUL code unit if included in char_count
+                    let eff_bytes: u64 = u16_bytes
+                    if eff_bytes >= 2u64
+                        && blk.data[4u64 + eff_bytes - 2u64] == 0u8
+                        && blk.data[4u64 + eff_bytes - 1u64] == 0u8
+                    {
+                        eff_bytes -= 2u64
+                    }
+                    unicode_name_utf16be = blk.data[4u64..4u64 + eff_bytes]
+                    has_unicode_name = true
+                }
+            }
+        } else if blk.key == ALI_LSCT || blk.key == ALI_LSDK {
+            if blk.data.len() >= 4u64 {
+                let raw_div: u32 = std.bytes.load_u32_be(blk.data, 0u64)
+                divider_type = SectionDivider.from_u32(raw_div)
+            }
+        }
+    }
+
+    // Slice this layer's channel image data
+    if it.chan_pos > blen || total_ch_data > blen - it.chan_pos {
+        fail .SectionOutOfBounds {
+            section: SECTION_CHANNEL_DATA,
+            offset: it.chan_pos,
+            length: total_ch_data,
+            file_len: blen,
+        }
+    }
+    let channel_data_raw: [u8] = body[it.chan_pos..it.chan_pos + total_ch_data]
+    let layer_idx: u16 = it.idx
+
+    it.rec_pos = next_rec_pos
+    it.chan_pos = it.chan_pos + total_ch_data
+    it.idx += 1u16
+
+    .Some(LayerView {
+        index: layer_idx,
+        top,
+        left,
+        bottom,
+        right,
+        channel_count,
+        blend_mode,
+        blend_mode_key,
+        opacity,
+        clipping,
+        flags,
+        psd_width: it.psd_width,
+        psd_height: it.psd_height,
+        is_psb: it.is_psb,
+        depth: it.depth,
+        color_mode: it.color_mode,
+        channels_raw,
+        channel_data_raw,
+        mask_data,
+        blending_ranges,
+        pascal_name,
+        additional_info_raw,
+        unicode_name_utf16be,
+        has_unicode_name,
+        divider_type,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// PsdView — Zero-Allocation Top-Level Document View
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` view of an Adobe Photoshop PSD (v1) or PSB (v2) document.
+@derive(Copy, Eq)
+pub struct PsdView {
+    /// Decoded 26-byte File Header.
+    pub header: PsdHeader
+    /// Color Mode Data payload (768B planar RGB palette for Indexed, duotone info, or empty).
+    pub color_mode_data: [u8]
+    /// Image Resources payload (concatenated `"8BIM"` resource blocks).
+    pub image_resources: [u8]
+    /// Layer and Mask Information payload (empty if no layers/masks).
+    pub layer_and_mask: [u8]
+    /// Image Data section (2-byte compression method + composite planar image data).
+    pub image_data: [u8]
+}
+
+/// Parse and validate all five major sections of a PSD (v1) or PSB (v2) byte slice.
+/// Zero heap allocations (`@budget(max_heap_allocs: 0)` compatible).
+pub fn PsdView.parse(buf: [u8]) -> PsdView fails { PsdError } {
+    let header: PsdHeader = PsdHeader.parse(buf)?
+    let n: u64 = buf.len()
+    let pos: u64 = PSD_HEADER_LEN
+
+    // Section 2: Color Mode Data (4-byte length prefix)
+    if n - pos < 4u64 {
+        fail .Truncated { needed: 4u64, available: n - pos }
+    }
+    let cm_len: u64 = std.bytes.load_u32_be(buf, pos).to_u64()
+    pos += 4u64
+    if cm_len > n - pos {
+        fail .SectionOutOfBounds { section: SECTION_COLOR_MODE, offset: pos, length: cm_len, file_len: n }
+    }
+    let color_mode_data: [u8] = buf[pos..pos + cm_len]
+    pos += cm_len
+
+    // Section 3: Image Resources (4-byte length prefix)
+    if n - pos < 4u64 {
+        fail .Truncated { needed: 4u64, available: n - pos }
+    }
+    let res_len: u64 = std.bytes.load_u32_be(buf, pos).to_u64()
+    pos += 4u64
+    if res_len > n - pos {
+        fail .SectionOutOfBounds { section: SECTION_IMAGE_RESOURCES, offset: pos, length: res_len, file_len: n }
+    }
+    let image_resources: [u8] = buf[pos..pos + res_len]
+    pos += res_len
+
+    // Section 4: Layer and Mask Information (4-byte length in PSD, 8-byte length in PSB)
+    let lm_len_width: u64 = if header.is_psb() { 8u64 } else { 4u64 }
+    if n - pos < lm_len_width {
+        fail .Truncated { needed: lm_len_width, available: n - pos }
+    }
+    let lm_len: u64 = if header.is_psb() {
+        std.bytes.load_u64_be(buf, pos)
+    } else {
+        std.bytes.load_u32_be(buf, pos).to_u64()
+    }
+    pos += lm_len_width
+    if lm_len > n - pos {
+        fail .SectionOutOfBounds { section: SECTION_LAYER_MASK, offset: pos, length: lm_len, file_len: n }
+    }
+    let layer_and_mask: [u8] = buf[pos..pos + lm_len]
+    pos += lm_len
+
+    // Section 5: Image Data (2-byte compression + planar pixel data)
+    let image_data: [u8] = buf[pos..n]
+    if image_data.len() < 2u64 {
+        fail .Truncated { needed: 2u64, available: image_data.len() }
+    }
+    let comp_raw: u16 = std.bytes.load_u16_be(image_data, 0u64)
+    if Compression.from_u16(comp_raw) is .None {
+        fail .InvalidCompression { compression: comp_raw }
+    }
+
+    PsdView {
+        header,
+        color_mode_data,
+        image_resources,
+        layer_and_mask,
+        image_data,
+    }
+}
+
+/// Image width in pixels.
+@inline(always)
+pub fn PsdView.width(v: PsdView) -> u32 { v.header.width }
+
+/// Image height in pixels.
+@inline(always)
+pub fn PsdView.height(v: PsdView) -> u32 { v.header.height }
+
+/// Bits per channel (`1`, `8`, `16`, or `32`).
+@inline(always)
+pub fn PsdView.depth(v: PsdView) -> PsdDepth { v.header.depth }
+
+/// Document color mode.
+@inline(always)
+pub fn PsdView.color_mode(v: PsdView) -> ColorMode { v.header.color_mode }
+
+/// Total composite channel count (`1..=56`).
+@inline(always)
+pub fn PsdView.channel_count(v: PsdView) -> u16 { v.header.channel_count }
+
+/// `true` if PSB Large Document format (version 2).
+@inline(always)
+pub fn PsdView.is_psb(v: PsdView) -> bool { v.header.is_psb() }
+
+/// Required output byte count for RGBA8 decoding (`width * height * 4`).
+@inline(always)
+pub fn PsdView.rgba_byte_len(v: PsdView) -> u64 fails { PsdError } {
+    let px: u64 = v.header.pixel_count()?
+    checked_mul_u64(px, 4u64)?
+}
+
+/// Recommended scratch byte length for zero-alloc row-level decoding (`row_bytes * 4`).
+@inline(always)
+pub fn PsdView.scratch_byte_len(v: PsdView) -> u64 fails { PsdError } {
+    let rb: u64 = v.header.depth.row_bytes(v.header.width.to_u64())?
+    checked_mul_u64(rb, 4u64)?
+}
+
+/// Lookup `[R, G, B]` from an Indexed color mode's 768-byte planar palette (`[R0..R255, G0..G255, B0..B255]`).
+@inline(always)
+pub fn PsdView.indexed_palette_rgb(v: PsdView, index: u8) -> Option<[u8; 3]> {
+    if v.color_mode_data.len() < 768u64 {
+        return .None
+    }
+    let i: u64 = index.to_u64()
+    .Some([
+        v.color_mode_data[i],
+        v.color_mode_data[256u64 + i],
+        v.color_mode_data[512u64 + i],
+    ])
+}
+
+/// Zero-allocation iterator over `"8BIM"` Image Resource blocks.
+@inline(always)
+pub fn PsdView.resources(v: PsdView) -> ResourceIter {
+    ResourceIter { buf: v.image_resources, pos: 0u64 }
+}
+
+/// Find the first Image Resource block matching `resource_id`.
+pub fn PsdView.find_resource(v: PsdView, resource_id: u16) -> Option<ResourceBlock> fails { PsdError } {
+    let p: u64 = 0u64
+    loop {
+        let .Some(blk) = parse_next_resource(v.image_resources, mut p)? else { break }
+        if blk.resource_id == resource_id {
+            return .Some(blk)
+        }
+    }
+    .None
+}
+
+/// Extract embedded ICC color profile bytes (Image Resource ID `1039`), if present.
+pub fn PsdView.icc_profile(v: PsdView) -> Option<[u8]> fails { PsdError } {
+    match v.find_resource(RES_ICC_PROFILE)? {
+        .Some(blk) => .Some(blk.data),
+        .None => .None,
+    }
+}
+
+/// Extract parsed `ResolutionInfo` (Image Resource ID `1005`), if present.
+pub fn PsdView.resolution_info(v: PsdView) -> Option<ResolutionInfo> fails { PsdError } {
+    match v.find_resource(RES_RESOLUTION_INFO)? {
+        .Some(blk) => .Some(ResolutionInfo.parse(blk.data)?),
+        .None => .None,
+    }
+}
+
+/// Extract Layer Group IDs raw slice (Image Resource ID `1026`), if present.
+pub fn PsdView.layer_group_ids(v: PsdView) -> Option<[u8]> fails { PsdError } {
+    match v.find_resource(RES_LAYER_GROUP_IDS)? {
+        .Some(blk) => .Some(blk.data),
+        .None => .None,
+    }
+}
+
+/// Extract Slices raw slice (Image Resource ID `1050`), if present.
+pub fn PsdView.slices_data(v: PsdView) -> Option<[u8]> fails { PsdError } {
+    match v.find_resource(RES_SLICES)? {
+        .Some(blk) => .Some(blk.data),
+        .None => .None,
+    }
+}
+
+/// Composite Image Data section compression method.
+@inline(always)
+pub fn PsdView.composite_compression(v: PsdView) -> Compression fails { PsdError } {
+    if v.image_data.len() < 2u64 {
+        fail .Truncated { needed: 2u64, available: v.image_data.len() }
+    }
+    let raw: u16 = std.bytes.load_u16_be(v.image_data, 0u64)
+    let .Some(c) = Compression.from_u16(raw) else {
+        fail .InvalidCompression { compression: raw }
+    }
+    c
+}
+
+/// Scan `layer_info_body` (starting at `layer_count: i16`) to find the byte offset
+/// where channel image data begins. Zero heap allocations.
+priv fn locate_layer_channel_data(body: [u8], is_psb: bool) -> (u16, bool, u64) fails { PsdError } {
+    let blen: u64 = body.len()
+    if blen == 0u64 {
+        return (0u16, false, 0u64)
+    }
+    if blen < 2u64 {
+        fail .InvalidLayerInfo { offset: 0u64 }
+    }
+    let raw_count: i32 = std.bytes.load_i16_be(body, 0u64).to_i32()
+    let merged_has_alpha: bool = raw_count < 0i32
+    let count: u16 = if raw_count < 0i32 { (0i32 - raw_count).to_u16() } else { raw_count.to_u16() }
+    let pos: u64 = 2u64
+    let ch_stride: u64 = if is_psb { 10u64 } else { 6u64 }
+    let i: u16 = 0u16
+    while i < count {
+        if pos > blen || blen - pos < 18u64 {
+            fail .InvalidLayerInfo { offset: pos }
+        }
+        let ch_cnt: u16 = std.bytes.load_u16_be(body, pos + 16u64)
+        pos += 18u64
+        let ch_bytes: u64 = checked_mul_u64(ch_cnt.to_u64(), ch_stride)?
+        if ch_bytes > blen - pos {
+            fail .InvalidLayerInfo { offset: pos }
+        }
+        pos += ch_bytes
+        if blen - pos < 16u64 {
+            fail .InvalidLayerInfo { offset: pos }
+        }
+        let extra_len: u64 = std.bytes.load_u32_be(body, pos + 12u64).to_u64()
+        pos += 16u64
+        if extra_len > blen - pos {
+            fail .InvalidLayerInfo { offset: pos }
+        }
+        pos += extra_len
+        i += 1u16
+    }
+    (count, merged_has_alpha, pos)
+}
+
+/// Parse metadata of the Layer & Mask Information section (including automatic `Lr16`/`Lr32`
+/// fallback for 16-bit and 32-bit Photoshop documents). Zero heap allocations.
+pub fn PsdView.layer_section_meta(v: PsdView) -> LayerSectionMeta fails { PsdError } {
+    let lm: [u8] = v.layer_and_mask
+    let n: u64 = lm.len()
+    if n == 0u64 {
+        return LayerSectionMeta {
+            layer_info_body: [],
+            layer_count: 0u16,
+            merged_has_alpha: false,
+            channel_data_offset: 0u64,
+            global_mask_raw: [],
+            global_additional_info_raw: [],
+        }
+    }
+    let is_psb: bool = v.header.is_psb()
+    let len_w: u64 = if is_psb { 8u64 } else { 4u64 }
+    if n < len_w {
+        fail .SectionOutOfBounds { section: SECTION_LAYER_INFO, offset: 0u64, length: len_w, file_len: n }
+    }
+    let li_len: u64 = if is_psb {
+        std.bytes.load_u64_be(lm, 0u64)
+    } else {
+        std.bytes.load_u32_be(lm, 0u64).to_u64()
+    }
+    let pos: u64 = len_w
+    if li_len > n - pos {
+        fail .SectionOutOfBounds { section: SECTION_LAYER_INFO, offset: pos, length: li_len, file_len: n }
+    }
+    let layer_info_body: [u8] = lm[pos..pos + li_len]
+    // Layer info section length is rounded up to a multiple of 2
+    let li_padded: u64 = align_up_2(li_len)?
+    pos = if li_padded <= n - pos { pos + li_padded } else { pos + li_len }
+
+    // Global Layer Mask Info (4-byte length prefix, optional if section ended)
+    let global_mask_raw: [u8] = []
+    if n - pos >= 4u64 {
+        let gm_len: u64 = std.bytes.load_u32_be(lm, pos).to_u64()
+        pos += 4u64
+        if gm_len > n - pos {
+            fail .SectionOutOfBounds { section: SECTION_GLOBAL_MASK, offset: pos, length: gm_len, file_len: n }
+        }
+        global_mask_raw = lm[pos..pos + gm_len]
+        pos += gm_len
+    }
+
+    let global_additional_info_raw: [u8] = if pos < n { lm[pos..n] } else { [] }
+
+    // For 16-bit / 32-bit files where primary layer_info is empty, check global `Lr16`/`Lr32`/`Layr`
+    if layer_info_body.len() == 0u64 && global_additional_info_raw.len() >= 12u64 {
+        let gp: u64 = 0u64
+        loop {
+            let .Some(blk) = parse_next_ali(global_additional_info_raw, mut gp, is_psb, 4u64)? else { break }
+            if blk.key == ALI_LR16 || blk.key == ALI_LR32 || blk.key == ALI_LAYR {
+                layer_info_body = blk.data
+                break
+            }
+        }
+    }
+
+    let (layer_count, merged_has_alpha, channel_data_offset) =
+        locate_layer_channel_data(layer_info_body, is_psb)?
+
+    LayerSectionMeta {
+        layer_info_body,
+        layer_count,
+        merged_has_alpha,
+        channel_data_offset,
+        global_mask_raw,
+        global_additional_info_raw,
+    }
+}
+
+/// Zero-allocation iterator over all layers in file order (bottom-to-top).
+pub fn PsdView.layers(v: PsdView) -> LayerIter fails { PsdError } {
+    let meta: LayerSectionMeta = v.layer_section_meta()?
+    LayerIter {
+        body: meta.layer_info_body,
+        rec_pos: if meta.layer_count > 0u16 { 2u64 } else { 0u64 },
+        chan_pos: meta.channel_data_offset,
+        idx: 0u16,
+        count: meta.layer_count,
+        psd_width: v.header.width,
+        psd_height: v.header.height,
+        is_psb: v.header.is_psb(),
+        depth: v.header.depth,
+        color_mode: v.header.color_mode,
+    }
+}
+
+/// Total number of layer records in this document.
+pub fn PsdView.layer_count(v: PsdView) -> u16 fails { PsdError } {
+    let meta: LayerSectionMeta = v.layer_section_meta()?
+    meta.layer_count
+}
+
+/// True if layer count was negative (first alpha channel in composite is merged transparency).
+pub fn PsdView.merged_has_alpha(v: PsdView) -> bool fails { PsdError } {
+    let meta: LayerSectionMeta = v.layer_section_meta()?
+    meta.merged_has_alpha
+}
+
+/// Parsed Global Layer Mask Info, if present and non-empty.
+pub fn PsdView.global_layer_mask(v: PsdView) -> Option<GlobalLayerMaskInfo> fails { PsdError } {
+    let meta: LayerSectionMeta = v.layer_section_meta()?
+    if meta.global_mask_raw.len() == 0u64 {
+        .None
+    } else {
+        .Some(GlobalLayerMaskInfo.parse(meta.global_mask_raw)?)
+    }
+}
+
+/// Zero-allocation iterator over Global Additional Layer Information blocks.
+pub fn PsdView.global_additional_info(v: PsdView) -> AdditionalInfoIter fails { PsdError } {
+    let meta: LayerSectionMeta = v.layer_section_meta()?
+    AdditionalInfoIter {
+        buf: meta.global_additional_info_raw,
+        pos: 0u64,
+        is_psb: v.header.is_psb(),
+        pad_align: 4u64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pixel Decoding Helpers (Composite & Layer)
+// ---------------------------------------------------------------------------
+
+/// Clamp a 32-bit float in `[0.0, 1.0]` to an 8-bit unsigned sample `0..=255`.
+@inline(always)
+priv fn f32_sample_to_u8(bits: u32) -> u8 {
+    let f: f32 = std.f32.from_bits(bits)
+    if f <= 0.0f32 {
+        0u8
+    } else if f >= 1.0f32 {
+        255u8
+    } else {
+        let scaled: f32 = f * 255.0f32 + 0.5f32
+        if scaled >= 255.0f32 { 255u8 } else { scaled.to_u8() }
+    }
+}
+
+/// Extract an 8-bit sample at pixel `x` from a decoded channel row slice at depth `depth`.
+@inline(always)
+priv fn sample_row_to_u8(row: [u8], x: u64, depth: PsdDepth) -> u8 {
+    match depth {
+        .One => {
+            let b: u8 = row[x >> 3u64]
+            let shift: u8 = (7u64 - (x & 7u64)).to_u8()
+            // Photoshop Bitmap: 0 = white (255), 1 = black (0)
+            if ((b >> shift) & 1u8) != 0u8 { 0u8 } else { 255u8 }
+        }
+        .Eight => row[x],
+        // High byte of big-endian u16 == u16 / 256 (matches Photoshop & psd 0.3.5)
+        .Sixteen => row[x << 1u64],
+        .ThirtyTwo => f32_sample_to_u8(std.bytes.load_u32_be(row, x << 2u64)),
+    }
+}
+
+/// Read one scanline compressed byte count from an RLE row-count table (`u16` BE in PSD, `u32` BE in PSB).
+@inline(always)
+priv fn read_rle_row_count(table: [u8], row_idx: u64, is_psb: bool) -> u64 {
+    if is_psb {
+        std.bytes.load_u32_be(table, row_idx << 2u64).to_u64()
+    } else {
+        std.bytes.load_u16_be(table, row_idx << 1u64).to_u64()
+    }
+}
+
+/// Pack one scanline of 8-bit RGB(A) planar rows into `out_rgba[dst_off..dst_off + width*4]`
+/// using single-pass 32-bit word stores.
+@inline(always)
+@overflow(wrap)
+priv fn pack_rgb8_row_rgba(
+    r: [u8],
+    g: [u8],
+    b: [u8],
+    a: [u8],
+    has_a: bool,
+    x_start: u64,
+    x_end: u64,
+    mut out_rgba: [u8],
+    dst_byte_off: u64,
+) {
+    let x: u64 = x_start
+    let o: u64 = dst_byte_off
+    if has_a {
+        while x < x_end {
+            let px: u32 = r[x].to_u32()
+                | (g[x].to_u32() << 8u32)
+                | (b[x].to_u32() << 16u32)
+                | (a[x].to_u32() << 24u32)
+            std.bytes.store_u32_le_slice(mut out_rgba, o, px)
+            x += 1u64
+            o += 4u64
+        }
+    } else {
+        while x < x_end {
+            let px: u32 = r[x].to_u32()
+                | (g[x].to_u32() << 8u32)
+                | (b[x].to_u32() << 16u32)
+                | 0xFF00_0000u32
+            std.bytes.store_u32_le_slice(mut out_rgba, o, px)
+            x += 1u64
+            o += 4u64
+        }
+    }
+}
+
+/// Pack one scanline of arbitrary color mode / depth planar rows into `out_rgba`.
+@overflow(wrap)
+priv fn pack_generic_row_rgba(
+    v: PsdView,
+    c0: [u8],
+    c1: [u8],
+    c2: [u8],
+    c3: [u8],
+    has_c1: bool,
+    has_c2: bool,
+    has_c3: bool,
+    x_start: u64,
+    x_end: u64,
+    mut out_rgba: [u8],
+    dst_byte_off: u64,
+) {
+    let d: PsdDepth = v.header.depth
+    let cm: ColorMode = v.header.color_mode
+    let x: u64 = x_start
+    let o: u64 = dst_byte_off
+    match cm {
+        .Rgb => {
+            while x < x_end {
+                let rv: u8 = sample_row_to_u8(c0, x, d)
+                let gv: u8 = if has_c1 { sample_row_to_u8(c1, x, d) } else { rv }
+                let bv: u8 = if has_c2 { sample_row_to_u8(c2, x, d) } else { rv }
+                let av: u8 = if has_c3 { sample_row_to_u8(c3, x, d) } else { 255u8 }
+                let px: u32 = rv.to_u32()
+                    | (gv.to_u32() << 8u32)
+                    | (bv.to_u32() << 16u32)
+                    | (av.to_u32() << 24u32)
+                std.bytes.store_u32_le_slice(mut out_rgba, o, px)
+                x += 1u64
+                o += 4u64
+            }
+        }
+        .Grayscale | .Duotone | .Bitmap => {
+            let use_alpha: bool = has_c1 && cm == .Grayscale
+            while x < x_end {
+                let gv: u8 = sample_row_to_u8(c0, x, d)
+                let av: u8 = if use_alpha { sample_row_to_u8(c1, x, d) } else { 255u8 }
+                let px: u32 = gv.to_u32()
+                    | (gv.to_u32() << 8u32)
+                    | (gv.to_u32() << 16u32)
+                    | (av.to_u32() << 24u32)
+                std.bytes.store_u32_le_slice(mut out_rgba, o, px)
+                x += 1u64
+                o += 4u64
+            }
+        }
+        .Indexed => {
+            let has_pal: bool = v.color_mode_data.len() >= 768u64
+            while x < x_end {
+                let idx: u64 = sample_row_to_u8(c0, x, d).to_u64()
+                let rv: u8 = if has_pal { v.color_mode_data[idx] } else { idx.to_u8() }
+                let gv: u8 = if has_pal { v.color_mode_data[256u64 + idx] } else { idx.to_u8() }
+                let bv: u8 = if has_pal { v.color_mode_data[512u64 + idx] } else { idx.to_u8() }
+                let px: u32 = rv.to_u32()
+                    | (gv.to_u32() << 8u32)
+                    | (bv.to_u32() << 16u32)
+                    | 0xFF00_0000u32
+                std.bytes.store_u32_le_slice(mut out_rgba, o, px)
+                x += 1u64
+                o += 4u64
+            }
+        }
+        .Cmyk => {
+            // Photoshop stores CMYK inverted (255 = 0% ink, 0 = 100% ink)
+            while x < x_end {
+                let cv: u32 = sample_row_to_u8(c0, x, d).to_u32()
+                let mv: u32 = if has_c1 { sample_row_to_u8(c1, x, d).to_u32() } else { 255u32 }
+                let yv: u32 = if has_c2 { sample_row_to_u8(c2, x, d).to_u32() } else { 255u32 }
+                let kv: u32 = if has_c3 { sample_row_to_u8(c3, x, d).to_u32() } else { 255u32 }
+                let rv: u32 = (cv * kv + 127u32) / 255u32
+                let gv: u32 = (mv * kv + 127u32) / 255u32
+                let bv: u32 = (yv * kv + 127u32) / 255u32
+                let px: u32 = rv | (gv << 8u32) | (bv << 16u32) | 0xFF00_0000u32
+                std.bytes.store_u32_le_slice(mut out_rgba, o, px)
+                x += 1u64
+                o += 4u64
+            }
+        }
+        .Multichannel | .Lab => {
+            while x < x_end {
+                let rv: u8 = sample_row_to_u8(c0, x, d)
+                let gv: u8 = if has_c1 { sample_row_to_u8(c1, x, d) } else { rv }
+                let bv: u8 = if has_c2 { sample_row_to_u8(c2, x, d) } else { rv }
+                let av: u8 = if has_c3 { sample_row_to_u8(c3, x, d) } else { 255u8 }
+                let px: u32 = rv.to_u32()
+                    | (gv.to_u32() << 8u32)
+                    | (bv.to_u32() << 16u32)
+                    | (av.to_u32() << 24u32)
+                std.bytes.store_u32_le_slice(mut out_rgba, o, px)
+                x += 1u64
+                o += 4u64
+            }
+        }
+    }
+}
+
+/// Decode composite image data using Raw (`0`) or PackBits RLE (`1`) into `out_rgba`
+/// with **0 heap allocations** (uses `scratch[0..row_bytes * 4]` for RLE scanlines).
+pub fn PsdView.decode_rgba_raw_rle_into(
+    v: PsdView,
+    mut out_rgba: [u8],
+    mut scratch: [u8],
+) fails { PsdError } {
+    let w: u64 = v.header.width.to_u64()
+    let h: u64 = v.header.height.to_u64()
+    let need_out: u64 = v.rgba_byte_len()?
+    if out_rgba.len() < need_out {
+        fail .BufferTooSmall { needed: need_out, available: out_rgba.len() }
+    }
+    let ch_cnt: u64 = v.header.channel_count.to_u64()
+    let row_bytes: u64 = v.header.depth.row_bytes(w)?
+    let plane_bytes: u64 = checked_mul_u64(row_bytes, h)?
+    let comp: Compression = v.composite_compression()?
+    let img: [u8] = v.image_data
+    let has_c1: bool = ch_cnt >= 2u64
+    let has_c2: bool = ch_cnt >= 3u64
+    let has_c3: bool = ch_cnt == 4u64 || (ch_cnt > 4u64 && v.header.color_mode == .Cmyk)
+    let is_fast_rgb8: bool = v.header.color_mode == .Rgb && v.header.depth == .Eight && ch_cnt >= 3u64
+
+    match comp {
+        .Raw => {
+            let total_raw: u64 = checked_mul_u64(plane_bytes, ch_cnt)?
+            if img.len() - 2u64 < total_raw {
+                fail .Truncated { needed: total_raw, available: img.len() - 2u64 }
+            }
+            let p0: [u8] = img[2u64..2u64 + plane_bytes]
+            let p1: [u8] = if has_c1 { img[2u64 + plane_bytes..2u64 + plane_bytes * 2u64] } else { p0 }
+            let p2: [u8] = if has_c2 { img[2u64 + plane_bytes * 2u64..2u64 + plane_bytes * 3u64] } else { p0 }
+            let p3: [u8] = if has_c3 { img[2u64 + plane_bytes * 3u64..2u64 + plane_bytes * 4u64] } else { [] }
+
+            if is_fast_rgb8 {
+                let px_total: u64 = w * h
+                pack_rgb8_row_rgba(p0, p1, p2, p3, has_c3, 0u64, px_total, mut out_rgba, 0u64)
+            } else {
+                let y: u64 = 0u64
+                while y < h {
+                    let rb_off: u64 = y * row_bytes
+                    let r0: [u8] = p0[rb_off..rb_off + row_bytes]
+                    let r1: [u8] = if has_c1 { p1[rb_off..rb_off + row_bytes] } else { r0 }
+                    let r2: [u8] = if has_c2 { p2[rb_off..rb_off + row_bytes] } else { r0 }
+                    let r3: [u8] = if has_c3 { p3[rb_off..rb_off + row_bytes] } else { [] }
+                    pack_generic_row_rgba(
+                        v, r0, r1, r2, r3, has_c1, has_c2, has_c3,
+                        0u64, w, mut out_rgba, y * (w << 2u64),
+                    )
+                    y += 1u64
+                }
+            }
+        }
+        .Rle => {
+            let need_scratch: u64 = checked_mul_u64(row_bytes, 4u64)?
+            if scratch.len() < need_scratch {
+                fail .ScratchTooSmall { needed: need_scratch, available: scratch.len() }
+            }
+            let is_psb: bool = v.header.is_psb()
+            let cnt_w: u64 = if is_psb { 4u64 } else { 2u64 }
+            let total_rows: u64 = checked_mul_u64(ch_cnt, h)?
+            let table_bytes: u64 = checked_mul_u64(total_rows, cnt_w)?
+            if img.len() - 2u64 < table_bytes {
+                fail .Truncated { needed: table_bytes, available: img.len() - 2u64 }
+            }
+            let table: [u8] = img[2u64..2u64 + table_bytes]
+            let data_base: u64 = 2u64 + table_bytes
+
+            // Compute exact compressed plane offsets for channels 0..min(ch_cnt, 4)
+            let off0: u64 = data_base
+            let sum0: u64 = 0u64
+            let ry: u64 = 0u64
+            while ry < h {
+                sum0 = checked_add_u64(sum0, read_rle_row_count(table, ry, is_psb))?
+                ry += 1u64
+            }
+            let off1: u64 = checked_add_u64(off0, sum0)?
+            let sum1: u64 = 0u64
+            if has_c1 {
+                ry = 0u64
+                while ry < h {
+                    sum1 = checked_add_u64(sum1, read_rle_row_count(table, h + ry, is_psb))?
+                    ry += 1u64
+                }
+            }
+            let off2: u64 = checked_add_u64(off1, sum1)?
+            let sum2: u64 = 0u64
+            if has_c2 {
+                ry = 0u64
+                while ry < h {
+                    sum2 = checked_add_u64(sum2, read_rle_row_count(table, h * 2u64 + ry, is_psb))?
+                    ry += 1u64
+                }
+            }
+            let off3: u64 = checked_add_u64(off2, sum2)?
+            let sum3: u64 = 0u64
+            if has_c3 {
+                ry = 0u64
+                while ry < h {
+                    sum3 = checked_add_u64(sum3, read_rle_row_count(table, h * 3u64 + ry, is_psb))?
+                    ry += 1u64
+                }
+            }
+            let end_needed: u64 = checked_add_u64(off3, sum3)?
+            if end_needed > img.len() {
+                fail .Truncated { needed: end_needed, available: img.len() }
+            }
+
+            // Decode all channels row-by-row in L1 cache and pack single-pass RGBA
+            let cur0: u64 = off0
+            let cur1: u64 = off1
+            let cur2: u64 = off2
+            let cur3: u64 = off3
+            let s1: u64 = row_bytes
+            let s2: u64 = row_bytes * 2u64
+            let s3: u64 = row_bytes * 3u64
+            let s4: u64 = row_bytes * 4u64
+            let y: u64 = 0u64
+            while y < h {
+                let len0: u64 = read_rle_row_count(table, y, is_psb)
+                let _ = packbits_decode_row(img[cur0..cur0 + len0], mut scratch[0u64..s1])?
+                cur0 += len0
+
+                if has_c1 {
+                    let len1: u64 = read_rle_row_count(table, h + y, is_psb)
+                    let _ = packbits_decode_row(img[cur1..cur1 + len1], mut scratch[s1..s2])?
+                    cur1 += len1
+                }
+                if has_c2 {
+                    let len2: u64 = read_rle_row_count(table, h * 2u64 + y, is_psb)
+                    let _ = packbits_decode_row(img[cur2..cur2 + len2], mut scratch[s2..s3])?
+                    cur2 += len2
+                }
+                if has_c3 {
+                    let len3: u64 = read_rle_row_count(table, h * 3u64 + y, is_psb)
+                    let _ = packbits_decode_row(img[cur3..cur3 + len3], mut scratch[s3..s4])?
+                    cur3 += len3
+                }
+
+                let r0: [u8] = scratch[0u64..s1]
+                let r1: [u8] = if has_c1 { scratch[s1..s2] } else { r0 }
+                let r2: [u8] = if has_c2 { scratch[s2..s3] } else { r0 }
+                let r3: [u8] = if has_c3 { scratch[s3..s4] } else { [] }
+                let dst_off: u64 = y * (w << 2u64)
+                if is_fast_rgb8 {
+                    pack_rgb8_row_rgba(r0, r1, r2, r3, has_c3, 0u64, w, mut out_rgba, dst_off)
+                } else {
+                    pack_generic_row_rgba(
+                        v, r0, r1, r2, r3, has_c1, has_c2, has_c3,
+                        0u64, w, mut out_rgba, dst_off,
+                    )
+                }
+                y += 1u64
+            }
+        }
+        .ZipNoPrediction => fail .UnsupportedCompression { compression: 2u16 },
+        .ZipWithPrediction => fail .UnsupportedCompression { compression: 3u16 },
+    }
+}
+
+/// Decode composite image data (`0` Raw, `1` PackBits RLE, `2` ZIP, `3` ZIP with prediction)
+/// into caller-owned `out_rgba` (`width * height * 4` bytes) using reusable `scratch` (`row_bytes * 4`).
+///
+/// Zero heap allocations when composite compression is `Raw` or `Rle`.
+pub fn PsdView.decode_rgba_into(
+    v: PsdView,
+    mut out_rgba: [u8],
+    mut scratch: [u8],
+) fails { PsdError } {
+    let comp: Compression = v.composite_compression()?
+    match comp {
+        .Raw | .Rle => v.decode_rgba_raw_rle_into(mut out_rgba, mut scratch)?,
+        .ZipNoPrediction | .ZipWithPrediction => {
+            let with_pred: bool = comp == .ZipWithPrediction
+            let w: u64 = v.header.width.to_u64()
+            let h: u64 = v.header.height.to_u64()
+            let need_out: u64 = v.rgba_byte_len()?
+            if out_rgba.len() < need_out {
+                fail .BufferTooSmall { needed: need_out, available: out_rgba.len() }
+            }
+            let ch_cnt: u64 = v.header.channel_count.to_u64()
+            let row_bytes: u64 = v.header.depth.row_bytes(w)?
+            let plane_bytes: u64 = checked_mul_u64(row_bytes, h)?
+            let total_uncomp: u64 = checked_mul_u64(plane_bytes, ch_cnt)?
+            let inflated: Vec<u8> = try {
+                std.compress.deflate.inflate_into_exact(
+                    v.image_data[2u64..v.image_data.len()],
+                    total_uncomp,
+                    std.compress.deflate.DEFAULT_MAX_BLOCKS,
+                )?
+            } catch {
+                std.compress.deflate.Error.Malformed
+                | std.compress.deflate.Error.Truncated
+                | std.compress.deflate.Error.OutputTooLarge
+                | std.compress.deflate.Error.ChecksumMismatch
+                | std.compress.deflate.Error.BlockLimit
+                | std.compress.deflate.Error.UnsupportedDictionary => fail .MalformedZip,
+            }
+            if with_pred {
+                let ms: [u8] = inflated.view_of_mut()
+                let ci: u64 = 0u64
+                while ci < ch_cnt {
+                    let off: u64 = ci * plane_bytes
+                    zip_unpredict_plane(mut ms[off..off + plane_bytes], w, h, v.header.depth)?
+                    ci += 1u64
+                }
+            }
+            let raw: [u8] = inflated.view_of()
+            let has_c1: bool = ch_cnt >= 2u64
+            let has_c2: bool = ch_cnt >= 3u64
+            let has_c3: bool = ch_cnt == 4u64 || (ch_cnt > 4u64 && v.header.color_mode == .Cmyk)
+            let p0: [u8] = raw[0u64..plane_bytes]
+            let p1: [u8] = if has_c1 { raw[plane_bytes..plane_bytes * 2u64] } else { p0 }
+            let p2: [u8] = if has_c2 { raw[plane_bytes * 2u64..plane_bytes * 3u64] } else { p0 }
+            let p3: [u8] = if has_c3 { raw[plane_bytes * 3u64..plane_bytes * 4u64] } else { [] }
+            let y: u64 = 0u64
+            while y < h {
+                let off: u64 = y * row_bytes
+                let r0: [u8] = p0[off..off + row_bytes]
+                let r1: [u8] = if has_c1 { p1[off..off + row_bytes] } else { r0 }
+                let r2: [u8] = if has_c2 { p2[off..off + row_bytes] } else { r0 }
+                let r3: [u8] = if has_c3 { p3[off..off + row_bytes] } else { [] }
+                pack_generic_row_rgba(
+                    v, r0, r1, r2, r3, has_c1, has_c2, has_c3,
+                    0u64, w, mut out_rgba, y * (w << 2u64),
+                )
+                y += 1u64
+            }
+        }
+    }
+}
+
+/// Convenience allocating helper decoding the composite image to RGBA8 (`width * height * 4`).
+pub fn PsdView.decode_rgba(v: PsdView) -> Vec<u8> fails { PsdError } {
+    let out_len: u64 = v.rgba_byte_len()?
+    let scr_len: u64 = v.scratch_byte_len()?
+    let out: Vec<u8> = Vec.filled<u8>(out_len, 0u8)
+    let scr: Vec<u8> = Vec.filled<u8>(scr_len, 0u8)
+    let out_s: [u8] = out.view_of_mut()
+    let scr_s: [u8] = scr.view_of_mut()
+    v.decode_rgba_into(mut out_s, mut scr_s)?
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Layer Pixel Decoding (Full Canvas & Tight Bounds)
+// ---------------------------------------------------------------------------
+
+/// Internal state for streaming one layer channel row-by-row (Raw or PackBits RLE).
+@derive(Copy, Eq)
+priv struct LayerChanCursor {
+    present: bool
+    comp: Compression
+    raw: [u8]
+    table_off: u64
+    data_cur: u64
+    row_bytes: u64
+    is_psb: bool
+}
+
+priv fn init_layer_chan_cursor(
+    opt_slice: Option<[u8]>,
+    lh: u64,
+    row_bytes: u64,
+    is_psb: bool,
+) -> LayerChanCursor fails { PsdError } {
+    let .Some(sl) = opt_slice else {
+        return LayerChanCursor {
+            present: false,
+            comp: .Raw,
+            raw: [],
+            table_off: 0u64,
+            data_cur: 0u64,
+            row_bytes,
+            is_psb,
+        }
+    }
+    if sl.len() < 2u64 {
+        fail .Truncated { needed: 2u64, available: sl.len() }
+    }
+    let raw_c: u16 = std.bytes.load_u16_be(sl, 0u64)
+    let .Some(comp) = Compression.from_u16(raw_c) else {
+        fail .InvalidCompression { compression: raw_c }
+    }
+    match comp {
+        .Raw => {
+            let need: u64 = checked_mul_u64(row_bytes, lh)?
+            if sl.len() - 2u64 < need {
+                fail .Truncated { needed: need, available: sl.len() - 2u64 }
+            }
+            LayerChanCursor {
+                present: true,
+                comp: .Raw,
+                raw: sl,
+                table_off: 2u64,
+                data_cur: 2u64,
+                row_bytes,
+                is_psb,
+            }
+        }
+        .Rle => {
+            let cnt_w: u64 = if is_psb { 4u64 } else { 2u64 }
+            let table_bytes: u64 = checked_mul_u64(lh, cnt_w)?
+            if sl.len() - 2u64 < table_bytes {
+                fail .Truncated { needed: table_bytes, available: sl.len() - 2u64 }
+            }
+            LayerChanCursor {
+                present: true,
+                comp: .Rle,
+                raw: sl,
+                table_off: 2u64,
+                data_cur: 2u64 + table_bytes,
+                row_bytes,
+                is_psb,
+            }
+        }
+        .ZipNoPrediction | .ZipWithPrediction => {
+            LayerChanCursor {
+                present: true,
+                comp,
+                raw: sl,
+                table_off: 2u64,
+                data_cur: 2u64,
+                row_bytes,
+                is_psb,
+            }
+        }
+    }
+}
+
+/// Skip `skip_rows` rows in an RLE or Raw channel cursor without decompressing.
+priv fn skip_layer_chan_rows(mut c: LayerChanCursor, skip_rows: u64) fails { PsdError } {
+    if !c.present || skip_rows == 0u64 {
+        return
+    }
+    match c.comp {
+        .Raw => {
+            let delta: u64 = checked_mul_u64(skip_rows, c.row_bytes)?
+            c.data_cur = checked_add_u64(c.data_cur, delta)?
+        }
+        .Rle => {
+            let table: [u8] = c.raw[c.table_off..c.raw.len()]
+            let y: u64 = 0u64
+            while y < skip_rows {
+                let rlen: u64 = read_rle_row_count(table, y, c.is_psb)
+                if rlen > c.raw.len() - c.data_cur {
+                    fail .Truncated { needed: rlen, available: c.raw.len() - c.data_cur }
+                }
+                c.data_cur += rlen
+                y += 1u64
+            }
+        }
+        .ZipNoPrediction | .ZipWithPrediction => {}
+    }
+}
+
+/// Decode row `y` of a Raw or RLE channel cursor.
+/// Returns `(is_raw, raw_offset)`:
+/// - If Raw: advances cursor and returns `(true, start_offset)` without touching `dst`.
+/// - If RLE: decodes PackBits into `dst` and returns `(false, 0)`.
+@inline(always)
+priv fn step_layer_chan_row(
+    mut c: LayerChanCursor,
+    y: u64,
+    mut dst: [u8],
+) -> (bool, u64) fails { PsdError } {
+    if !c.present {
+        return (false, 0u64)
+    }
+    match c.comp {
+        .Raw => {
+            let start: u64 = c.data_cur
+            c.data_cur = start + c.row_bytes
+            (true, start)
+        }
+        .Rle => {
+            let table: [u8] = c.raw[c.table_off..c.raw.len()]
+            let rlen: u64 = read_rle_row_count(table, y, c.is_psb)
+            if rlen > c.raw.len() - c.data_cur {
+                fail .Truncated { needed: rlen, available: c.raw.len() - c.data_cur }
+            }
+            let src_row: [u8] = c.raw[c.data_cur..c.data_cur + rlen]
+            c.data_cur += rlen
+            let _ = packbits_decode_row(src_row, mut dst)?
+            (false, 0u64)
+        }
+        .ZipNoPrediction => fail .UnsupportedCompression { compression: 2u16 },
+        .ZipWithPrediction => fail .UnsupportedCompression { compression: 3u16 },
+    }
+}
+
+/// Decode one layer's Raw/PackBits RLE channels into `out_rgba` with **0 heap allocations**.
+///
+/// - When `full_canvas == true`: `out_rgba` has size `psd_width * psd_height * 4` bytes; the layer is
+///   placed at `(layer.left, layer.top)` and clipped cleanly to `[0, psd_width) x [0, psd_height)`.
+/// - When `full_canvas == false`: `out_rgba` has size `layer.width() * layer.height() * 4` bytes
+///   (tight layer bounding box).
+/// - `scratch` must be at least `layer_row_bytes * 4` bytes.
+pub fn decode_layer_raw_rle_into(
+    v: PsdView,
+    layer: LayerView,
+    full_canvas: bool,
+    mut out_rgba: [u8],
+    mut scratch: [u8],
+) fails { PsdError } {
+    let lw: u64 = layer.width().to_u64()
+    let lh: u64 = layer.height().to_u64()
+    let dst_w: u64 = if full_canvas { v.header.width.to_u64() } else { lw }
+    let dst_h: u64 = if full_canvas { v.header.height.to_u64() } else { lh }
+    let need_out: u64 = checked_mul_u64(checked_mul_u64(dst_w, dst_h)?, 4u64)?
+    if out_rgba.len() < need_out {
+        fail .BufferTooSmall { needed: need_out, available: out_rgba.len() }
+    }
+
+    if lw == 0u64 || lh == 0u64 {
+        if need_out > 0u64 {
+            fill_bytes_fast(mut out_rgba[0u64..need_out], 0u8)
+        }
+        return
+    }
+
+    let row_bytes: u64 = layer.depth.row_bytes(lw)?
+    let need_scratch: u64 = checked_mul_u64(row_bytes, 4u64)?
+    if scratch.len() < need_scratch {
+        fail .ScratchTooSmall { needed: need_scratch, available: scratch.len() }
+    }
+
+    let c0: LayerChanCursor = init_layer_chan_cursor(layer.find_channel_slice(.Red), lh, row_bytes, layer.is_psb)?
+    if !c0.present {
+        fail .MissingChannel { channel_id: 0i16 }
+    }
+    let c1: LayerChanCursor = init_layer_chan_cursor(layer.find_channel_slice(.Green), lh, row_bytes, layer.is_psb)?
+    let c2: LayerChanCursor = init_layer_chan_cursor(layer.find_channel_slice(.Blue), lh, row_bytes, layer.is_psb)?
+    let c3: LayerChanCursor = init_layer_chan_cursor(layer.find_channel_slice(.TransparencyMask), lh, row_bytes, layer.is_psb)?
+
+    // Check for ZIP channels before doing work
+    if c0.comp == .ZipNoPrediction || c1.comp == .ZipNoPrediction || c2.comp == .ZipNoPrediction || c3.comp == .ZipNoPrediction {
+        fail .UnsupportedCompression { compression: 2u16 }
+    }
+    if c0.comp == .ZipWithPrediction || c1.comp == .ZipWithPrediction || c2.comp == .ZipWithPrediction || c3.comp == .ZipWithPrediction {
+        fail .UnsupportedCompression { compression: 3u16 }
+    }
+
+    // Compute clipped coordinates
+    let x_start: u64 = 0u64
+    let x_end: u64 = lw
+    let y_start: u64 = 0u64
+    let y_end: u64 = lh
+    let dst_x0: u64 = 0u64
+    let dst_y0: u64 = 0u64
+
+    if full_canvas {
+        let covers_full: bool = layer.left == 0i32
+            && layer.top == 0i32
+            && layer.right.to_u64() == dst_w
+            && layer.bottom.to_u64() == dst_h
+        if !covers_full {
+            fill_bytes_fast(mut out_rgba[0u64..need_out], 0u8)
+        }
+        let pw_i64: i64 = dst_w.to_i64()
+        let ph_i64: i64 = dst_h.to_i64()
+        let l_left: i64 = layer.left.to_i64()
+        let l_top: i64 = layer.top.to_i64()
+        let l_right: i64 = layer.right.to_i64()
+        let l_bottom: i64 = layer.bottom.to_i64()
+
+        if l_right <= 0i64 || l_bottom <= 0i64 || l_left >= pw_i64 || l_top >= ph_i64 {
+            return
+        }
+        let clip_l: i64 = if l_left < 0i64 { 0i64 } else { l_left }
+        let clip_t: i64 = if l_top < 0i64 { 0i64 } else { l_top }
+        let clip_r: i64 = if l_right > pw_i64 { pw_i64 } else { l_right }
+        let clip_b: i64 = if l_bottom > ph_i64 { ph_i64 } else { l_bottom }
+
+        x_start = (clip_l - l_left).to_u64()
+        x_end = (clip_r - l_left).to_u64()
+        y_start = (clip_t - l_top).to_u64()
+        y_end = (clip_b - l_top).to_u64()
+        dst_x0 = clip_l.to_u64()
+        dst_y0 = clip_t.to_u64()
+    }
+
+    // Skip rows above top clip boundary without decompressing
+    skip_layer_chan_rows(mut c0, y_start)?
+    skip_layer_chan_rows(mut c1, y_start)?
+    skip_layer_chan_rows(mut c2, y_start)?
+    skip_layer_chan_rows(mut c3, y_start)?
+
+    let s1: u64 = row_bytes
+    let s2: u64 = row_bytes * 2u64
+    let s3: u64 = row_bytes * 3u64
+    let s4: u64 = row_bytes * 4u64
+    let is_fast_rgb8: bool = layer.color_mode == .Rgb && layer.depth == .Eight
+    let dst_row_stride: u64 = dst_w << 2u64
+    let y: u64 = y_start
+    while y < y_end {
+        let (raw0, off0) = step_layer_chan_row(mut c0, y, mut scratch[0u64..s1])?
+        let (raw1, off1) = step_layer_chan_row(mut c1, y, mut scratch[s1..s2])?
+        let (raw2, off2) = step_layer_chan_row(mut c2, y, mut scratch[s2..s3])?
+        let (raw3, off3) = step_layer_chan_row(mut c3, y, mut scratch[s3..s4])?
+
+        let r0: [u8] = if raw0 { c0.raw[off0..off0 + row_bytes] } else { scratch[0u64..s1] }
+        let r1: [u8] = if !c1.present { r0 } else if raw1 { c1.raw[off1..off1 + row_bytes] } else { scratch[s1..s2] }
+        let r2: [u8] = if !c2.present { r0 } else if raw2 { c2.raw[off2..off2 + row_bytes] } else { scratch[s2..s3] }
+        let r3: [u8] = if !c3.present { [] } else if raw3 { c3.raw[off3..off3 + row_bytes] } else { scratch[s3..s4] }
+
+        let dst_y: u64 = dst_y0 + (y - y_start)
+        let dst_off: u64 = dst_y * dst_row_stride + (dst_x0 << 2u64)
+        if is_fast_rgb8 {
+            pack_rgb8_row_rgba(r0, r1, r2, r3, c3.present, x_start, x_end, mut out_rgba, dst_off)
+        } else {
+            pack_generic_row_rgba(
+                v, r0, r1, r2, r3, c1.present, c2.present, c3.present,
+                x_start, x_end, mut out_rgba, dst_off,
+            )
+        }
+        y += 1u64
+    }
+}
+
+/// Decode a single layer channel (any compression: Raw, PackBits RLE, ZIP 2, ZIP 3) into a fresh `Vec<u8>`.
+priv fn decode_layer_channel_any(
+    sl: [u8],
+    lw: u64,
+    lh: u64,
+    depth: PsdDepth,
+    is_psb: bool,
+) -> Vec<u8> fails { PsdError } {
+    if sl.len() < 2u64 {
+        fail .Truncated { needed: 2u64, available: sl.len() }
+    }
+    let raw_c: u16 = std.bytes.load_u16_be(sl, 0u64)
+    let .Some(comp) = Compression.from_u16(raw_c) else {
+        fail .InvalidCompression { compression: raw_c }
+    }
+    let row_bytes: u64 = depth.row_bytes(lw)?
+    let total: u64 = checked_mul_u64(row_bytes, lh)?
+    match comp {
+        .Raw => {
+            if sl.len() - 2u64 < total {
+                fail .Truncated { needed: total, available: sl.len() - 2u64 }
+            }
+            let out: Vec<u8> = Vec.filled<u8>(total, 0u8)
+            let out_s: [u8] = out.view_of_mut()
+            let _ = std.slice.copy_bytes(mut out_s, sl[2u64..2u64 + total])
+            out
+        }
+        .Rle => {
+            let cnt_w: u64 = if is_psb { 4u64 } else { 2u64 }
+            let table_bytes: u64 = checked_mul_u64(lh, cnt_w)?
+            if sl.len() - 2u64 < table_bytes {
+                fail .Truncated { needed: table_bytes, available: sl.len() - 2u64 }
+            }
+            let table: [u8] = sl[2u64..2u64 + table_bytes]
+            let cur: u64 = 2u64 + table_bytes
+            let out: Vec<u8> = Vec.filled<u8>(total, 0u8)
+            let out_s: [u8] = out.view_of_mut()
+            let y: u64 = 0u64
+            while y < lh {
+                let rlen: u64 = read_rle_row_count(table, y, is_psb)
+                if rlen > sl.len() - cur {
+                    fail .Truncated { needed: rlen, available: sl.len() - cur }
+                }
+                let row_off: u64 = y * row_bytes
+                let _ = packbits_decode_row(sl[cur..cur + rlen], mut out_s[row_off..row_off + row_bytes])?
+                cur += rlen
+                y += 1u64
+            }
+            out
+        }
+        .ZipNoPrediction => zip_decode_channel(sl[2u64..sl.len()], lw, lh, depth, false)?,
+        .ZipWithPrediction => zip_decode_channel(sl[2u64..sl.len()], lw, lh, depth, true)?,
+    }
+}
+
+/// Fallback layer decoder when at least one channel uses ZIP compression (`2` or `3`).
+priv fn decode_layer_zip_into(
+    v: PsdView,
+    layer: LayerView,
+    full_canvas: bool,
+    mut out_rgba: [u8],
+) fails { PsdError } {
+    let lw: u64 = layer.width().to_u64()
+    let lh: u64 = layer.height().to_u64()
+    let dst_w: u64 = if full_canvas { v.header.width.to_u64() } else { lw }
+    let dst_h: u64 = if full_canvas { v.header.height.to_u64() } else { lh }
+    let need_out: u64 = checked_mul_u64(checked_mul_u64(dst_w, dst_h)?, 4u64)?
+    if out_rgba.len() < need_out {
+        fail .BufferTooSmall { needed: need_out, available: out_rgba.len() }
+    }
+    if lw == 0u64 || lh == 0u64 {
+        if need_out > 0u64 {
+            fill_bytes_fast(mut out_rgba[0u64..need_out], 0u8)
+        }
+        return
+    }
+    let .Some(s0) = layer.find_channel_slice(.Red) else {
+        fail .MissingChannel { channel_id: 0i16 }
+    }
+    let p0: Vec<u8> = decode_layer_channel_any(s0, lw, lh, layer.depth, layer.is_psb)?
+    let has_c1: bool = false
+    let p1: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    if layer.find_channel_slice(.Green) is .Some(s1) {
+        p1 = decode_layer_channel_any(s1, lw, lh, layer.depth, layer.is_psb)?
+        has_c1 = true
+    }
+    let has_c2: bool = false
+    let p2: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    if layer.find_channel_slice(.Blue) is .Some(s2) {
+        p2 = decode_layer_channel_any(s2, lw, lh, layer.depth, layer.is_psb)?
+        has_c2 = true
+    }
+    let has_c3: bool = false
+    let p3: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    if layer.find_channel_slice(.TransparencyMask) is .Some(s3) {
+        p3 = decode_layer_channel_any(s3, lw, lh, layer.depth, layer.is_psb)?
+        has_c3 = true
+    }
+
+    let x_start: u64 = 0u64
+    let x_end: u64 = lw
+    let y_start: u64 = 0u64
+    let y_end: u64 = lh
+    let dst_x0: u64 = 0u64
+    let dst_y0: u64 = 0u64
+    if full_canvas {
+        fill_bytes_fast(mut out_rgba[0u64..need_out], 0u8)
+        let pw_i64: i64 = dst_w.to_i64()
+        let ph_i64: i64 = dst_h.to_i64()
+        let l_left: i64 = layer.left.to_i64()
+        let l_top: i64 = layer.top.to_i64()
+        let l_right: i64 = layer.right.to_i64()
+        let l_bottom: i64 = layer.bottom.to_i64()
+        if l_right <= 0i64 || l_bottom <= 0i64 || l_left >= pw_i64 || l_top >= ph_i64 {
+            return
+        }
+        let clip_l: i64 = if l_left < 0i64 { 0i64 } else { l_left }
+        let clip_t: i64 = if l_top < 0i64 { 0i64 } else { l_top }
+        let clip_r: i64 = if l_right > pw_i64 { pw_i64 } else { l_right }
+        let clip_b: i64 = if l_bottom > ph_i64 { ph_i64 } else { l_bottom }
+        x_start = (clip_l - l_left).to_u64()
+        x_end = (clip_r - l_left).to_u64()
+        y_start = (clip_t - l_top).to_u64()
+        y_end = (clip_b - l_top).to_u64()
+        dst_x0 = clip_l.to_u64()
+        dst_y0 = clip_t.to_u64()
+    }
+
+    let row_bytes: u64 = layer.depth.row_bytes(lw)?
+    let v0: [u8] = p0.view_of()
+    let v1: [u8] = if has_c1 { p1.view_of() } else { v0 }
+    let v2: [u8] = if has_c2 { p2.view_of() } else { v0 }
+    let v3: [u8] = if has_c3 { p3.view_of() } else { [] }
+    let dst_row_stride: u64 = dst_w << 2u64
+    let y: u64 = y_start
+    while y < y_end {
+        let off: u64 = y * row_bytes
+        let r0: [u8] = v0[off..off + row_bytes]
+        let r1: [u8] = if has_c1 { v1[off..off + row_bytes] } else { r0 }
+        let r2: [u8] = if has_c2 { v2[off..off + row_bytes] } else { r0 }
+        let r3: [u8] = if has_c3 { v3[off..off + row_bytes] } else { [] }
+        let dst_y: u64 = dst_y0 + (y - y_start)
+        let dst_off: u64 = dst_y * dst_row_stride + (dst_x0 << 2u64)
+        pack_generic_row_rgba(
+            v, r0, r1, r2, r3, has_c1, has_c2, has_c3,
+            x_start, x_end, mut out_rgba, dst_off,
+        )
+        y += 1u64
+    }
+}
+
+priv fn layer_has_zip_channel(layer: LayerView) -> bool {
+    if layer.find_channel_slice(.Red) is .Some(s) && s.len() >= 2u64 {
+        let c: u16 = std.bytes.load_u16_be(s, 0u64)
+        if c == 2u16 || c == 3u16 { return true }
+    }
+    if layer.find_channel_slice(.Green) is .Some(s) && s.len() >= 2u64 {
+        let c: u16 = std.bytes.load_u16_be(s, 0u64)
+        if c == 2u16 || c == 3u16 { return true }
+    }
+    if layer.find_channel_slice(.Blue) is .Some(s) && s.len() >= 2u64 {
+        let c: u16 = std.bytes.load_u16_be(s, 0u64)
+        if c == 2u16 || c == 3u16 { return true }
+    }
+    if layer.find_channel_slice(.TransparencyMask) is .Some(s) && s.len() >= 2u64 {
+        let c: u16 = std.bytes.load_u16_be(s, 0u64)
+        if c == 2u16 || c == 3u16 { return true }
+    }
+    false
+}
+
+/// Decode a single layer onto the full PSD canvas (`psd_width * psd_height * 4` bytes)
+/// using reusable `scratch` (`layer_row_bytes * 4` bytes).
+///
+/// Zero heap allocations for Raw (`0`) and PackBits RLE (`1`) channels; transparently
+/// supports ZIP without/with prediction (`2`/`3`) as well.
+pub fn PsdView.decode_layer_rgba_into(
+    v: PsdView,
+    layer: LayerView,
+    mut out_rgba: [u8],
+    mut scratch: [u8],
+) fails { PsdError } {
+    if layer_has_zip_channel(layer) {
+        decode_layer_zip_into(v, layer, true, mut out_rgba)?
+    } else {
+        decode_layer_raw_rle_into(v, layer, true, mut out_rgba, mut scratch)?
+    }
+}
+
+/// Decode a single layer into its tight bounding rectangle (`layer.width() * layer.height() * 4` bytes)
+/// using reusable `scratch` (`layer_row_bytes * 4` bytes).
+///
+/// Zero heap allocations for Raw (`0`) and PackBits RLE (`1`) channels.
+pub fn PsdView.decode_layer_bounds_rgba_into(
+    v: PsdView,
+    layer: LayerView,
+    mut out_rgba: [u8],
+    mut scratch: [u8],
+) fails { PsdError } {
+    if layer_has_zip_channel(layer) {
+        decode_layer_zip_into(v, layer, false, mut out_rgba)?
+    } else {
+        decode_layer_raw_rle_into(v, layer, false, mut out_rgba, mut scratch)?
+    }
+}
+
+/// Convenience allocating helper decoding a layer onto the full PSD canvas (`psd_width * psd_height * 4`).
+pub fn PsdView.decode_layer_rgba(v: PsdView, layer: LayerView) -> Vec<u8> fails { PsdError } {
+    let out_len: u64 = v.rgba_byte_len()?
+    let rb: u64 = layer.depth.row_bytes(layer.width().to_u64())?
+    let scr_len: u64 = checked_mul_u64(rb, 4u64)?
+    let out: Vec<u8> = Vec.filled<u8>(out_len, 0u8)
+    let scr: Vec<u8> = Vec.filled<u8>(if scr_len == 0u64 { 4u64 } else { scr_len }, 0u8)
+    let out_s: [u8] = out.view_of_mut()
+    let scr_s: [u8] = scr.view_of_mut()
+    v.decode_layer_rgba_into(layer, mut out_s, mut scr_s)?
+    out
+}

@@ -1,0 +1,15 @@
+/// Pure Blood zero-allocation binary codec for Adobe Photoshop PSD (v1) and PSB (v2 Large Document)
+/// files: 26-byte header, Color Mode Data (768B indexed palette & duotone), Image Resources
+/// (`"8BIM"` streaming iterator, ICC 1039, Resolution 1005, Layer Group IDs, Slices),
+/// Layer & Mask Information (`LayerIter`, `ChannelInfo`, all 28 blend modes, flags, Pascal + `luni`
+/// Unicode names, `"8BIM"`/`"8B64"` Additional Layer Information), Raw / PackBits RLE / ZIP
+/// (without & with horizontal prediction) channel & composite decoding into caller-owned buffers,
+/// zero-allocation layer compositor (`flatten_layers_rgba_into`), and canonical `PsdWriter`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "psd_image"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

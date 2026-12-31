@@ -1,0 +1,416 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs across PSD (v1) and PSB (v2)
+/// parsing, resources, layers, Unicode names, Raw + PackBits RLE decoding, and layer
+/// compositing (`flatten_layers_rgba_into`); plus `std.Tape` round-trip property tests
+/// and zero-trap fuzzing on arbitrary and mutated byte buffers.
+namespace psd_image
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_psd_full_walk(
+    buf: [u8],
+    mut out_rgba: [u8],
+    mut base_alpha: [u8],
+    mut scratch: [u8],
+    mut name_buf: [u8],
+) -> u64 fails { PsdError } {
+    let view: PsdView = PsdView.parse(buf)?
+    let acc: u64 = view.width().to_u64()
+        + view.height().to_u64()
+        + view.channel_count().to_u64()
+        + view.depth().to_u16().to_u64()
+        + view.color_mode().to_u16().to_u64()
+        + view.color_mode_data.len()
+
+    // Image resources zero-alloc walk
+    let rit: ResourceIter = view.resources()
+    loop {
+        let .Some(rb) = rit.next()? else { break }
+        acc = acc + rb.resource_id.to_u64() + rb.name.len() + rb.data.len()
+    }
+    if view.resolution_info()? is .Some(ri) {
+        acc = acc + ri.h_dpi().to_u64() + ri.v_dpi().to_u64()
+    }
+    if view.icc_profile()? is .Some(icc) {
+        acc = acc + icc.len()
+    }
+
+    // Composite Raw/PackBits RLE decode into caller-owned buffer (0 heap allocs)
+    view.decode_rgba_raw_rle_into(mut out_rgba, mut scratch)?
+    let n_out: u64 = view.rgba_byte_len()?
+    let pi: u64 = 0u64
+    while pi < n_out {
+        acc = acc + out_rgba[pi].to_u64()
+        pi += 1u64
+    }
+
+    // Layer streaming, ChannelInfoIter, AdditionalInfoIter, zero-alloc name + pixel decode
+    let lit: LayerIter = view.layers()?
+    loop {
+        let .Some(layer) = lit.next()? else { break }
+        acc = acc + layer.width().to_u64() + layer.height().to_u64()
+            + layer.opacity.to_u64() + layer.flags.to_u64()
+            + layer.blend_mode.to_index().to_u64()
+
+        let nlen: u64 = layer.name_utf8_into(mut name_buf)?
+        let ni: u64 = 0u64
+        while ni < nlen {
+            acc = acc + name_buf[ni].to_u64()
+            ni += 1u64
+        }
+
+        let cit: ChannelInfoIter = layer.channels()
+        loop {
+            let .Some(ci) = cit.next() else { break }
+            acc = acc + ci.data_len
+        }
+
+        let ait: AdditionalInfoIter = layer.additional_info()
+        loop {
+            let .Some(ab) = ait.next()? else { break }
+            acc = acc + ab.key.to_u64() + ab.data.len()
+        }
+
+        if !layer.is_empty() {
+            decode_layer_raw_rle_into(view, layer, true, mut out_rgba, mut scratch)?
+            let k: u64 = 0u64
+            while k < n_out {
+                acc = acc + out_rgba[k].to_u64()
+                k += 1u64
+            }
+        }
+    }
+
+    // Zero-alloc layer compositor
+    view.flatten_layers_rgba_into(mut out_rgba, mut base_alpha, mut scratch)?
+    let fi: u64 = 0u64
+    while fi < n_out {
+        acc = acc + out_rgba[fi].to_u64()
+        fi += 1u64
+    }
+    acc
+}
+
+test "budget_zero_alloc_psd_and_psb_full_walk_decode_and_flatten" {
+    // 1. PSD v1 with resources, Raw + RLE layers, Unicode `luni`, clipping, and RLE composite
+    let w1: PsdWriter = PsdWriter.new(16u32, 12u32, 4u16, .Eight, .Rgb)?
+    w1.add_resolution_info(72u16, 72u16)?
+    w1.add_icc_profile([1u8, 2u8, 3u8, 4u8])?
+    let p0: Vec<u8> = make_pattern_rgba(16u32, 12u32, 3u8)
+    let p1: Vec<u8> = make_pattern_rgba(10u32, 8u32, 11u8)
+    let p2: Vec<u8> = make_pattern_rgba(10u32, 8u32, 19u8)
+    w1.add_layer_rgba("Base", 0i32, 0i32, 16u32, 12u32, p0.view_of(), LayerWriteOpts.normal(.Raw))?
+    w1.add_layer_rgba("Glow", 2i32, 3i32, 10u32, 8u32, p1.view_of(), LayerWriteOpts {
+        blend_mode: .Screen, opacity: 200u8, visible: true, clipped: false, compression: .Rle, include_luni: true,
+    })?
+    w1.add_layer_rgba("Tint", 2i32, 3i32, 10u32, 8u32, p2.view_of(), LayerWriteOpts {
+        blend_mode: .Multiply, opacity: 160u8, visible: true, clipped: true, compression: .Rle, include_luni: false,
+    })?
+    w1.set_composite_rgba(p0.view_of(), .Rle)?
+    let psd_raw: Vec<u8> = w1.finish()?
+
+    let out_rgba: Vec<u8> = Vec.filled<u8>(16u64 * 12u64 * 4u64, 0u8)
+    let base_alpha: Vec<u8> = Vec.filled<u8>(16u64 * 12u64, 0u8)
+    let scratch: Vec<u8> = Vec.filled<u8>(16u64 * 4u64, 0u8)
+    let name_buf: Vec<u8> = Vec.filled<u8>(256u64, 0u8)
+
+    let os: [u8] = out_rgba.view_of_mut()
+    let bs: [u8] = base_alpha.view_of_mut()
+    let ss: [u8] = scratch.view_of_mut()
+    let ns: [u8] = name_buf.view_of_mut()
+
+    let score1: u64 = zero_alloc_psd_full_walk(psd_raw.view_of(), mut os, mut bs, mut ss, mut ns)?
+    assert score1 > 0u64
+
+    // 2. PSB v2 with u32 RLE scanline byte counts
+    let w2: PsdWriter = PsdWriter.new_psb(16u32, 12u32, 4u16, .Eight, .Rgb)?
+    w2.add_layer_rgba("PSB_L0", 0i32, 0i32, 16u32, 12u32, p0.view_of(), LayerWriteOpts.normal(.Rle))?
+    w2.add_layer_rgba("PSB_L1", 1i32, 2i32, 10u32, 8u32, p1.view_of(), LayerWriteOpts {
+        blend_mode: .Overlay, opacity: 180u8, visible: true, clipped: false, compression: .Rle, include_luni: true,
+    })?
+    w2.set_composite_rgba(p0.view_of(), .Rle)?
+    let psb_raw: Vec<u8> = w2.finish()?
+    let score2: u64 = zero_alloc_psd_full_walk(psb_raw.view_of(), mut os, mut bs, mut ss, mut ns)?
+    assert score2 > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Property & Zero-Trap Fuzz Tests
+// ---------------------------------------------------------------------------
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+priv fn draw_ascii_name(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = 1u64 + t.pick(max_len)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push((97u64 + t.pick(26u64)).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+test "prop_packbits_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..40u64 {
+        let len: u64 = t.pick(260u64)
+        let row: Vec<u8> = Vec.with_capacity<u8>(len)
+        // Generate biased data mixing runs and random literals
+        let i: u64 = 0u64
+        while i < len {
+            let mode: u64 = t.pick(3u64)
+            if mode == 0u64 {
+                let run: u64 = 1u64 + t.pick(20u64)
+                let val: u8 = t.pick(256u64).to_u8()
+                let k: u64 = 0u64
+                while k < run && i < len {
+                    row.push(val)
+                    i += 1u64
+                    k += 1u64
+                }
+            } else {
+                row.push(t.pick(256u64).to_u8())
+                i += 1u64
+            }
+        }
+        let enc: std.bytes.Bytes = std.bytes.Bytes.new()
+        let elen: u64 = packbits_encode_row(row.view_of(), mut enc)
+        assert elen == enc.len()
+
+        let dec: Vec<u8> = Vec.filled<u8>(if len == 0u64 { 1u64 } else { len }, 0u8)
+        let ds: [u8] = dec.view_of_mut()
+        let dlen: u64 = packbits_decode_row(enc.view_of(), mut ds[0u64..len])?
+        assert dlen == len
+        assert slice_eq(dec.view_of()[0u64..len], row.view_of())
+    }
+}
+
+test "prop_psd_and_psb_writer_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let modes: [BlendMode; 4] = [.Normal, .Multiply, .Screen, .Overlay]
+    let comps: [Compression; 4] = [.Raw, .Rle, .ZipNoPrediction, .ZipWithPrediction]
+    for _ in 0u64..12u64 {
+        let is_psb: bool = t.pick(2u64) == 1u64
+        let ver: PsdVersion = if is_psb { .Psb } else { .Psd }
+        let w_px: u32 = (4u64 + t.pick(13u64)).to_u32()
+        let h_px: u32 = (4u64 + t.pick(13u64)).to_u32()
+        let ch_cnt: u16 = if t.pick(2u64) == 0u64 { 3u16 } else { 4u16 }
+
+        let wr: PsdWriter = PsdWriter.new_with_version(ver, w_px, h_px, ch_cnt, .Eight, .Rgb)?
+        if t.pick(2u64) == 1u64 {
+            wr.add_resolution_info((72u64 + t.pick(229u64)).to_u16(), 72u16)?
+        }
+
+        let layer_n: u64 = 1u64 + t.pick(3u64)
+        let exp_names: Vec<Vec<u8>> = []
+        let exp_pixels: Vec<Vec<u8>> = []
+        let li: u64 = 0u64
+        while li < layer_n {
+            let name: Vec<u8> = draw_ascii_name(mut t, 12u64)
+            let lw: u32 = (1u64 + t.pick(w_px.to_u64())).to_u32()
+            let lh: u32 = (1u64 + t.pick(h_px.to_u64())).to_u32()
+            let left: i32 = t.pick((w_px - lw + 1u32).to_u64()).to_i32()
+            let top: i32 = t.pick((h_px - lh + 1u32).to_u64()).to_i32()
+            let px_len: u64 = lw.to_u64() * lh.to_u64() * 4u64
+            let rgba: Vec<u8> = Vec.with_capacity<u8>(px_len)
+            let pi: u64 = 0u64
+            while pi < px_len {
+                rgba.push(t.pick(256u64).to_u8())
+                pi += 1u64
+            }
+            let comp: Compression = comps[t.pick(4u64)]
+            let opts: LayerWriteOpts = LayerWriteOpts {
+                blend_mode: modes[t.pick(4u64)],
+                opacity: t.pick(256u64).to_u8(),
+                visible: t.pick(2u64) == 0u64,
+                clipped: false,
+                compression: comp,
+                include_luni: t.pick(2u64) == 1u64,
+            }
+            wr.add_layer_rgba(name.view_of(), top, left, lw, lh, rgba.view_of(), opts)?
+            exp_names.push(name)
+            exp_pixels.push(rgba)
+            li += 1u64
+        }
+
+        let comp_px: Vec<u8> = make_pattern_rgba(w_px, h_px, t.pick(256u64).to_u8())
+        // If 3-channel composite, force expected alpha to 255
+        if ch_cnt == 3u16 {
+            let cs: [u8] = comp_px.view_of_mut()
+            let clen: u64 = cs.len()
+            let k: u64 = 3u64
+            while k < clen {
+                cs[k] = 255u8
+                k += 4u64
+            }
+        }
+        let comp_mode: Compression = if t.pick(2u64) == 0u64 { .Raw } else { .Rle }
+        wr.set_composite_rgba(comp_px.view_of(), comp_mode)?
+        let encoded: Vec<u8> = wr.finish()?
+
+        let view: PsdView = PsdView.parse(encoded.view_of())?
+        assert view.is_psb() == is_psb
+        assert view.width() == w_px && view.height() == h_px
+        assert view.layer_count()? == layer_n.to_u16()
+        assert slice_eq(view.decode_rgba()?.view_of(), comp_px.view_of())
+
+        let lit: LayerIter = view.layers()?
+        let idx: u64 = 0u64
+        let scr: Vec<u8> = Vec.filled<u8>(w_px.to_u64() * 4u64, 0u8)
+        let scr_s: [u8] = scr.view_of_mut()
+        let nbuf: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+        let nbuf_s: [u8] = nbuf.view_of_mut()
+        loop {
+            let .Some(layer) = lit.next()? else { break }
+            let nlen: u64 = layer.name_utf8_into(mut nbuf_s)?
+            assert slice_eq(nbuf_s[0u64..nlen], exp_names[idx].view_of())
+            let lout: Vec<u8> = Vec.filled<u8>(layer.width().to_u64() * layer.height().to_u64() * 4u64, 0u8)
+            let ls: [u8] = lout.view_of_mut()
+            view.decode_layer_bounds_rgba_into(layer, mut ls, mut scr_s)?
+            assert slice_eq(lout.view_of(), exp_pixels[idx].view_of())
+            idx += 1u64
+        }
+        assert idx == layer_n
+    }
+}
+
+@overflow(wrap)
+priv fn fuzz_try_psd_inner(buf: [u8]) -> u64 fails { PsdError } {
+    let view: PsdView = PsdView.parse(buf)?
+    let acc: u64 = view.width().to_u64() + view.height().to_u64() + view.channel_count().to_u64()
+
+    let rit: ResourceIter = view.resources()
+    loop {
+        let .Some(rb) = rit.next()? else { break }
+        acc = acc + rb.resource_id.to_u64() + rb.data.len()
+    }
+
+    // Only attempt pixel decode if dimensions fit inside bounded fuzz budget (<= 64x64)
+    let w: u64 = view.width().to_u64()
+    let h: u64 = view.height().to_u64()
+    if w <= 64u64 && h <= 64u64 {
+        let out: Vec<u8> = Vec.filled<u8>(w * h * 4u64, 0u8)
+        let ba: Vec<u8> = Vec.filled<u8>(w * h, 0u8)
+        let scr: Vec<u8> = Vec.filled<u8>(w * 16u64 + 64u64, 0u8)
+        let os: [u8] = out.view_of_mut()
+        let bs: [u8] = ba.view_of_mut()
+        let ss: [u8] = scr.view_of_mut()
+        view.decode_rgba_into(mut os, mut ss)?
+        acc = acc + os[0u64].to_u64()
+
+        let lit: LayerIter = view.layers()?
+        let nbuf: Vec<u8> = Vec.filled<u8>(256u64, 0u8)
+        let ns: [u8] = nbuf.view_of_mut()
+        let seen: u64 = 0u64
+        loop {
+            let .Some(layer) = lit.next()? else { break }
+            acc = acc + layer.width().to_u64() + layer.height().to_u64()
+            if layer.pascal_name.len() < 200u64 && layer.unicode_name_utf16be.len() < 128u64 {
+                let _ = layer.name_utf8_into(mut ns)?
+            }
+            if layer.width() <= 64u32 && layer.height() <= 64u32 {
+                view.decode_layer_rgba_into(layer, mut os, mut ss)?
+            }
+            seen += 1u64
+            if seen >= 16u64 { break }
+        }
+        if seen <= 8u64 {
+            view.flatten_layers_rgba_into(mut os, mut bs, mut ss)?
+        }
+    }
+    acc
+}
+
+priv fn fuzz_try_psd(buf: [u8]) -> u64 {
+    fuzz_try_psd_inner(buf) catch {
+        PsdError.Truncated { .. }
+        | PsdError.IntegerOverflow
+        | PsdError.InvalidSignature { .. }
+        | PsdError.InvalidVersion { .. }
+        | PsdError.InvalidReserved
+        | PsdError.InvalidChannelCount { .. }
+        | PsdError.InvalidDimensions { .. }
+        | PsdError.InvalidDepth { .. }
+        | PsdError.InvalidColorMode { .. }
+        | PsdError.SectionOutOfBounds { .. }
+        | PsdError.InvalidResourceSignature { .. }
+        | PsdError.InvalidResourceLength { .. }
+        | PsdError.InvalidLayerInfo { .. }
+        | PsdError.InvalidBlendSignature { .. }
+        | PsdError.UnknownBlendMode { .. }
+        | PsdError.InvalidAdditionalInfoSignature { .. }
+        | PsdError.InvalidCompression { .. }
+        | PsdError.UnsupportedDepth { .. }
+        | PsdError.UnsupportedColorMode { .. }
+        | PsdError.UnsupportedCompression { .. }
+        | PsdError.MissingChannel { .. }
+        | PsdError.BufferTooSmall { .. }
+        | PsdError.ScratchTooSmall { .. }
+        | PsdError.MalformedPackBits { .. }
+        | PsdError.MalformedZip
+        | PsdError.InvalidWriterInput
+        | PsdError.LayerOutOfBounds { .. } => 0u64,
+    }
+}
+
+test "fuzz_psd_and_psb_arbitrary_and_mutated_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Build a valid PSD seed and a valid PSB seed to mutate
+    let wp: PsdWriter = PsdWriter.new(8u32, 6u32, 4u16, .Eight, .Rgb)?
+    wp.add_resolution_info(72u16, 72u16)?
+    wp.add_layer_rgba("L0", 0i32, 0i32, 8u32, 6u32,
+        make_pattern_rgba(8u32, 6u32, 1u8).view_of(),
+        LayerWriteOpts { blend_mode: .Normal, opacity: 255u8, visible: true, clipped: false, compression: .Rle, include_luni: true })?
+    wp.set_composite_rgba(make_pattern_rgba(8u32, 6u32, 2u8).view_of(), .Rle)?
+    let base_psd: Vec<u8> = wp.finish()?
+
+    let wb: PsdWriter = PsdWriter.new_psb(6u32, 4u32, 3u16, .Eight, .Rgb)?
+    wb.add_layer_rgba("P0", 0i32, 0i32, 6u32, 4u32,
+        make_pattern_rgba(6u32, 4u32, 3u8).view_of(),
+        LayerWriteOpts.normal(.Rle))?
+    wb.set_composite_rgba(make_solid_rgba(6u32, 4u32, 10u8, 20u8, 30u8, 255u8).view_of(), .Raw)?
+    let base_psb: Vec<u8> = wb.finish()?
+
+    for _ in 0u64..40u64 {
+        // 1. Completely arbitrary bytes
+        let raw: Vec<u8> = draw_bytes(mut t, 220u64)
+        let _ = fuzz_try_psd(raw.view_of())
+
+        // 2. Mutated + truncated PSD
+        let m1: Vec<u8> = base_psd.clone()
+        let flips1: u64 = 1u64 + t.pick(8u64)
+        let f1: u64 = 0u64
+        while f1 < flips1 {
+            let pos: u64 = t.pick(m1.len())
+            m1[pos] = t.pick(256u64).to_u8()
+            f1 += 1u64
+        }
+        let tr1: u64 = t.pick(m1.len() + 1u64)
+        let _ = fuzz_try_psd(m1.view_of()[0u64..tr1])
+
+        // 3. Mutated + truncated PSB
+        let m2: Vec<u8> = base_psb.clone()
+        let flips2: u64 = 1u64 + t.pick(8u64)
+        let f2: u64 = 0u64
+        while f2 < flips2 {
+            let pos: u64 = t.pick(m2.len())
+            m2[pos] = t.pick(256u64).to_u8()
+            f2 += 1u64
+        }
+        let tr2: u64 = t.pick(m2.len() + 1u64)
+        let _ = fuzz_try_psd(m2.view_of()[0u64..tr2])
+    }
+}

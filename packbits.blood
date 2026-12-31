@@ -1,0 +1,392 @@
+/// High-speed zero-allocation PackBits RLE (compression `1`) decoder/encoder and
+/// RFC 1950 Zlib/Deflate (`2` = ZIP without prediction, `3` = ZIP with horizontal
+/// prediction) decoder/encoder for PSD (v1) and PSB (v2) channels.
+namespace psd_image
+
+// ---------------------------------------------------------------------------
+// PackBits RLE (Zero-Allocation Fast Path)
+// ---------------------------------------------------------------------------
+
+/// Decode one PackBits-compressed scanline (or packet stream) `src` into `dst`.
+///
+/// Follows the Apple Macintosh ROM PackBits / TIFF 6.0 / Adobe Photoshop specification:
+/// - `hdr == 128` (`-128i8`): no-op, skipped.
+/// - `0 <= hdr <= 127`: copy `hdr + 1` literal bytes from `src` to `dst`.
+/// - `129 <= hdr <= 255`: repeat the next byte `257 - hdr` times into `dst`.
+///
+/// Zero heap allocations (`@budget(max_heap_allocs: 0)` compatible).
+/// Returns the total number of decoded bytes written into `dst`.
+@overflow(wrap)
+pub fn packbits_decode_row(src: [u8], mut dst: [u8]) -> u64 fails { PsdError } {
+    let src_len: u64 = src.len()
+    let dst_len: u64 = dst.len()
+    let si: u64 = 0u64
+    let di: u64 = 0u64
+
+    while si < src_len && di < dst_len {
+        let hdr: u8 = src[si]
+        si += 1u64
+        if hdr == 128u8 {
+            // No-op packet
+        } else if hdr < 128u8 {
+            let count: u64 = hdr.to_u64() + 1u64
+            if count > src_len - si {
+                fail .MalformedPackBits { offset: si }
+            }
+            if count > dst_len - di {
+                fail .MalformedPackBits { offset: si }
+            }
+            if count >= 8u64 {
+                let _ = std.slice.copy_bytes(mut dst[di..di + count], src[si..si + count])
+            } else {
+                let k: u64 = 0u64
+                while k < count {
+                    dst[di + k] = src[si + k]
+                    k += 1u64
+                }
+            }
+            si += count
+            di += count
+        } else {
+            // Repeat run: count = 257 - hdr (2..=128)
+            let count: u64 = 257u64 - hdr.to_u64()
+            if si >= src_len {
+                fail .MalformedPackBits { offset: si }
+            }
+            if count > dst_len - di {
+                fail .MalformedPackBits { offset: si }
+            }
+            let val: u8 = src[si]
+            si += 1u64
+            if count >= 8u64 {
+                let word: u64 = val.to_u64() * 0x0101_0101_0101_0101u64
+                let end8: u64 = di + count - 8u64
+                let p: u64 = di
+                while p <= end8 {
+                    std.bytes.store_u64_le_slice(mut dst, p, word)
+                    p += 8u64
+                }
+                let stop: u64 = di + count
+                while p < stop {
+                    dst[p] = val
+                    p += 1u64
+                }
+            } else {
+                let k: u64 = 0u64
+                while k < count {
+                    dst[di + k] = val
+                    k += 1u64
+                }
+            }
+            di += count
+        }
+    }
+    di
+}
+
+/// Encode a single scanline `src` using canonical Photoshop / TIFF 6.0 PackBits RLE,
+/// appending compressed packets to `out`. Returns the exact number of compressed bytes appended.
+///
+/// Emits repeat packets for runs of `>= 3` identical bytes (up to 128) and literal packets
+/// of `1..=128` bytes (stopping before any run of `>= 3`).
+pub fn packbits_encode_row(src: [u8], mut out: std.bytes.Bytes) -> u64 {
+    let start_len: u64 = out.len()
+    let n: u64 = src.len()
+    let i: u64 = 0u64
+    while i < n {
+        let v: u8 = src[i]
+        let run: u64 = 1u64
+        while run < 128u64 && i + run < n && src[i + run] == v {
+            run += 1u64
+        }
+        if run >= 3u64 {
+            out.push_byte((257u64 - run).to_u8())
+            out.push_byte(v)
+            i += run
+        } else {
+            let lit_start: u64 = i
+            let lit: u64 = 0u64
+            while lit < 128u64 && i < n {
+                if lit >= 1u64 && i + 2u64 < n && src[i] == src[i + 1u64] && src[i] == src[i + 2u64] {
+                    break
+                }
+                i += 1u64
+                lit += 1u64
+            }
+            out.push_byte((lit - 1u64).to_u8())
+            out.push_bytes(src[lit_start..lit_start + lit])
+        }
+    }
+    out.len() - start_len
+}
+
+/// Worst-case PackBits encoded byte length for a row of `row_len` bytes.
+@inline(always)
+pub fn packbits_max_encoded_len(row_len: u64) -> u64 fails { PsdError } {
+    if row_len == 0u64 {
+        return 0u64
+    }
+    let extra: u64 = ((row_len - 1u64) / 128u64) + 1u64
+    checked_add_u64(row_len, extra)?
+}
+
+/// Zero-allocation PackBits encoder for one scanline into caller-provided `dst`.
+/// Returns the number of compressed bytes written.
+pub fn packbits_encode_row_into(src: [u8], mut dst: [u8]) -> u64 fails { PsdError } {
+    let n: u64 = src.len()
+    let dlen: u64 = dst.len()
+    let i: u64 = 0u64
+    let o: u64 = 0u64
+    while i < n {
+        let v: u8 = src[i]
+        let run: u64 = 1u64
+        while run < 128u64 && i + run < n && src[i + run] == v {
+            run += 1u64
+        }
+        if run >= 3u64 {
+            if o + 2u64 > dlen {
+                fail .BufferTooSmall { needed: o + 2u64, available: dlen }
+            }
+            dst[o] = (257u64 - run).to_u8()
+            dst[o + 1u64] = v
+            o += 2u64
+            i += run
+        } else {
+            let lit_start: u64 = i
+            let lit: u64 = 0u64
+            while lit < 128u64 && i < n {
+                if lit >= 1u64 && i + 2u64 < n && src[i] == src[i + 1u64] && src[i] == src[i + 2u64] {
+                    break
+                }
+                i += 1u64
+                lit += 1u64
+            }
+            if o + 1u64 + lit > dlen {
+                fail .BufferTooSmall { needed: o + 1u64 + lit, available: dlen }
+            }
+            dst[o] = (lit - 1u64).to_u8()
+            o += 1u64
+            let _ = std.slice.copy_bytes(mut dst[o..o + lit], src[lit_start..lit_start + lit])
+            o += lit
+        }
+    }
+    o
+}
+
+// ---------------------------------------------------------------------------
+// ZIP Without/With Prediction (Compression 2 & 3) via std.compress.deflate
+// ---------------------------------------------------------------------------
+
+/// Undo Photoshop's horizontal delta prediction on a planar channel buffer in-place
+/// (for 8-bit and 16-bit BE; for 32-bit float, un-deltas and unshuffles 4 byte planes).
+@overflow(wrap)
+pub fn zip_unpredict_plane(mut plane: [u8], width: u64, height: u64, depth: PsdDepth) fails { PsdError } {
+    if width == 0u64 || height == 0u64 {
+        return
+    }
+    match depth {
+        .One => {}
+        .Eight => {
+            let row_bytes: u64 = width
+            let total: u64 = checked_mul_u64(row_bytes, height)?
+            if plane.len() < total {
+                fail .MalformedZip
+            }
+            let y: u64 = 0u64
+            while y < height {
+                let base: u64 = y * row_bytes
+                let x: u64 = 1u64
+                while x < width {
+                    plane[base + x] = plane[base + x] + plane[base + x - 1u64]
+                    x += 1u64
+                }
+                y += 1u64
+            }
+        }
+        .Sixteen => {
+            let row_bytes: u64 = checked_mul_u64(width, 2u64)?
+            let total: u64 = checked_mul_u64(row_bytes, height)?
+            if plane.len() < total {
+                fail .MalformedZip
+            }
+            let y: u64 = 0u64
+            while y < height {
+                let base: u64 = y * row_bytes
+                let prev: u16 = std.bytes.load_u16_be(plane, base)
+                let x: u64 = 1u64
+                while x < width {
+                    let off: u64 = base + (x << 1u64)
+                    let cur: u16 = std.bytes.load_u16_be(plane, off) + prev
+                    std.bytes.store_u16_be_slice(mut plane, off, cur)
+                    prev = cur
+                    x += 1u64
+                }
+                y += 1u64
+            }
+        }
+        .ThirtyTwo => {
+            let row_bytes: u64 = checked_mul_u64(width, 4u64)?
+            let total: u64 = checked_mul_u64(row_bytes, height)?
+            if plane.len() < total {
+                fail .MalformedZip
+            }
+            let tmp: Vec<u8> = Vec.filled<u8>(row_bytes, 0u8)
+            let tmp_s: [u8] = tmp.view_of_mut()
+            let y: u64 = 0u64
+            while y < height {
+                let base: u64 = y * row_bytes
+                // Step 1: horizontal byte delta decode across the entire row
+                let i: u64 = 1u64
+                while i < row_bytes {
+                    plane[base + i] = plane[base + i] + plane[base + i - 1u64]
+                    i += 1u64
+                }
+                // Step 2: de-interleave 4 byte planes back into big-endian 32-bit floats
+                let x: u64 = 0u64
+                while x < width {
+                    let dst_off: u64 = x << 2u64
+                    tmp_s[dst_off] = plane[base + x]
+                    tmp_s[dst_off + 1u64] = plane[base + width + x]
+                    tmp_s[dst_off + 2u64] = plane[base + (width << 1u64) + x]
+                    tmp_s[dst_off + 3u64] = plane[base + width * 3u64 + x]
+                    x += 1u64
+                }
+                let _ = std.slice.copy_bytes(mut plane[base..base + row_bytes], tmp_s)
+                y += 1u64
+            }
+        }
+    }
+}
+
+/// Apply Photoshop's horizontal delta prediction to a planar channel buffer in-place.
+@overflow(wrap)
+pub fn zip_predict_plane(mut plane: [u8], width: u64, height: u64, depth: PsdDepth) fails { PsdError } {
+    if width == 0u64 || height == 0u64 {
+        return
+    }
+    match depth {
+        .One => {}
+        .Eight => {
+            let row_bytes: u64 = width
+            let total: u64 = checked_mul_u64(row_bytes, height)?
+            if plane.len() < total {
+                fail .InvalidWriterInput
+            }
+            let y: u64 = 0u64
+            while y < height {
+                let base: u64 = y * row_bytes
+                let x: u64 = width
+                while x > 1u64 {
+                    x -= 1u64
+                    plane[base + x] = plane[base + x] - plane[base + x - 1u64]
+                }
+                y += 1u64
+            }
+        }
+        .Sixteen => {
+            let row_bytes: u64 = checked_mul_u64(width, 2u64)?
+            let total: u64 = checked_mul_u64(row_bytes, height)?
+            if plane.len() < total {
+                fail .InvalidWriterInput
+            }
+            let y: u64 = 0u64
+            while y < height {
+                let base: u64 = y * row_bytes
+                let x: u64 = width
+                while x > 1u64 {
+                    x -= 1u64
+                    let cur: u16 = std.bytes.load_u16_be(plane, base + (x << 1u64))
+                    let prev: u16 = std.bytes.load_u16_be(plane, base + ((x - 1u64) << 1u64))
+                    std.bytes.store_u16_be_slice(mut plane, base + (x << 1u64), cur - prev)
+                }
+                y += 1u64
+            }
+        }
+        .ThirtyTwo => {
+            let row_bytes: u64 = checked_mul_u64(width, 4u64)?
+            let total: u64 = checked_mul_u64(row_bytes, height)?
+            if plane.len() < total {
+                fail .InvalidWriterInput
+            }
+            let tmp: Vec<u8> = Vec.filled<u8>(row_bytes, 0u8)
+            let tmp_s: [u8] = tmp.view_of_mut()
+            let y: u64 = 0u64
+            while y < height {
+                let base: u64 = y * row_bytes
+                let x: u64 = 0u64
+                while x < width {
+                    let src_off: u64 = base + (x << 2u64)
+                    tmp_s[x] = plane[src_off]
+                    tmp_s[width + x] = plane[src_off + 1u64]
+                    tmp_s[(width << 1u64) + x] = plane[src_off + 2u64]
+                    tmp_s[width * 3u64 + x] = plane[src_off + 3u64]
+                    x += 1u64
+                }
+                let i: u64 = row_bytes
+                while i > 1u64 {
+                    i -= 1u64
+                    tmp_s[i] = tmp_s[i] - tmp_s[i - 1u64]
+                }
+                let _ = std.slice.copy_bytes(mut plane[base..base + row_bytes], tmp_s)
+                y += 1u64
+            }
+        }
+    }
+}
+
+/// Decompress a Photoshop ZIP-compressed (`2` or `3`) channel plane of `width x height` pixels.
+pub fn zip_decode_channel(
+    src: [u8],
+    width: u64,
+    height: u64,
+    depth: PsdDepth,
+    with_prediction: bool,
+) -> Vec<u8> fails { PsdError } {
+    let row_bytes: u64 = depth.row_bytes(width)?
+    let expected: u64 = checked_mul_u64(row_bytes, height)?
+    if expected == 0u64 {
+        return Vec.with_capacity<u8>(0u64)
+    }
+    let inflated: Vec<u8> = try {
+        std.compress.deflate.inflate_into_exact(
+            src,
+            expected,
+            std.compress.deflate.DEFAULT_MAX_BLOCKS,
+        )?
+    } catch {
+        std.compress.deflate.Error.Malformed
+        | std.compress.deflate.Error.Truncated
+        | std.compress.deflate.Error.OutputTooLarge
+        | std.compress.deflate.Error.ChecksumMismatch
+        | std.compress.deflate.Error.BlockLimit
+        | std.compress.deflate.Error.UnsupportedDictionary => fail .MalformedZip,
+    }
+    if with_prediction {
+        let mut_s: [u8] = inflated.view_of_mut()
+        zip_unpredict_plane(mut mut_s, width, height, depth)?
+    }
+    inflated
+}
+
+/// Compress a planar channel buffer using Photoshop ZIP compression (`2` or `3`).
+pub fn zip_encode_channel(
+    raw: [u8],
+    width: u64,
+    height: u64,
+    depth: PsdDepth,
+    with_prediction: bool,
+) -> Vec<u8> fails { PsdError } {
+    let row_bytes: u64 = depth.row_bytes(width)?
+    let expected: u64 = checked_mul_u64(row_bytes, height)?
+    if raw.len() != expected {
+        fail .InvalidWriterInput
+    }
+    if !with_prediction {
+        return std.compress.deflate.deflate_zlib(raw)
+    }
+    let copy: Vec<u8> = Vec.filled<u8>(expected, 0u8)
+    let copy_s: [u8] = copy.view_of_mut()
+    let _ = std.slice.copy_bytes(mut copy_s, raw)
+    zip_predict_plane(mut copy_s, width, height, depth)?
+    std.compress.deflate.deflate_zlib(copy.view_of())
+}

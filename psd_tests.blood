@@ -1,0 +1,755 @@
+/// Comprehensive unit and round-trip test suite for `psd_image` covering PSD v1,
+/// PSB v2, headers, Color Mode Data (Indexed palette, Duotone), `"8BIM"` Image
+/// Resources (Resolution 1005, ICC 1039, Layer Group IDs 1026, Slices 1050),
+/// Layer & Mask Info (`LayerIter`, `ChannelInfo`, all 28 blend modes, flags,
+/// Pascal + `luni` Unicode names, `lsct`/`lsdk` folders, `lfx2`/`tySh`, `"8B64"`),
+/// Raw / PackBits RLE / ZIP (2 & 3) decoders, compositor (`flatten_layers_rgba_into`),
+/// and error rejection paths.
+namespace psd_image
+
+priv fn make_solid_rgba(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let n: u64 = w.to_u64() * h.to_u64() * 4u64
+    let v: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let s: [u8] = v.view_of_mut()
+    fill_rgba_fast(mut s, r, g, b, a)
+    v
+}
+
+priv fn make_pattern_rgba(w: u32, h: u32, salt: u8) -> Vec<u8> {
+    let n: u64 = w.to_u64() * h.to_u64() * 4u64
+    let v: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let s: [u8] = v.view_of_mut()
+    let y: u64 = 0u64
+    while y < h.to_u64() {
+        let x: u64 = 0u64
+        while x < w.to_u64() {
+            let off: u64 = (y * w.to_u64() + x) << 2u64
+            s[off] = ((x * 13u64 + y * 5u64 + salt.to_u64()) & 0xFFu64).to_u8()
+            s[off + 1u64] = ((y * 17u64 + salt.to_u64() * 3u64) & 0xFFu64).to_u8()
+            s[off + 2u64] = (((x >> 2u64) * 31u64 + salt.to_u64()) & 0xFFu64).to_u8()
+            s[off + 3u64] = if (x + y) % 5u64 == 0u64 { 128u8 } else { 255u8 }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// 1. Header Parsing & Validation (PSD v1 & PSB v2)
+// ---------------------------------------------------------------------------
+
+test "header_psd_and_psb_roundtrip_all_modes_and_depths" {
+    let depths: [PsdDepth; 4] = [.One, .Eight, .Sixteen, .ThirtyTwo]
+    let modes: [ColorMode; 8] = [
+        .Bitmap, .Grayscale, .Indexed, .Rgb, .Cmyk, .Multichannel, .Duotone, .Lab,
+    ]
+    let di: u64 = 0u64
+    while di < 4u64 {
+        let mi: u64 = 0u64
+        while mi < 8u64 {
+            let is_psb: bool = (di + mi) % 2u64 == 1u64
+            let ver: PsdVersion = if is_psb { .Psb } else { .Psd }
+            let h: PsdHeader = PsdHeader {
+                version: ver,
+                channel_count: ((mi % 4u64) + 1u64).to_u16(),
+                height: if is_psb { 45_000u32 } else { 1024u32 },
+                width: if is_psb { 50_000u32 } else { 2048u32 },
+                depth: depths[di],
+                color_mode: modes[mi],
+            }
+            let buf: Vec<u8> = Vec.filled<u8>(PSD_HEADER_LEN, 0u8)
+            let bs: [u8] = buf.view_of_mut()
+            h.write_into(mut bs)?
+            let parsed: PsdHeader = PsdHeader.parse(buf.view_of())?
+            assert parsed == h
+            assert parsed.is_psb() == is_psb
+            mi += 1u64
+        }
+        di += 1u64
+    }
+}
+
+test "header_rejects_invalid_magic_version_reserved_channels_dims_depth_mode" {
+    // Truncated
+    let short: [u8; 25] = [0u8; 25]
+    let r_short: bool = { let _ = PsdHeader.parse(short)?; false } catch {
+        PsdError.Truncated { needed, available } => needed == 26u64 && available == 25u64,
+        _ => ?,
+    }
+    assert r_short
+
+    // Build valid baseline header
+    let base: Vec<u8> = Vec.filled<u8>(26u64, 0u8)
+    let bs: [u8] = base.view_of_mut()
+    let valid: PsdHeader = PsdHeader {
+        version: .Psd, channel_count: 4u16, height: 64u32, width: 64u32,
+        depth: .Eight, color_mode: .Rgb,
+    }
+    valid.write_into(mut bs)?
+
+    // Bad magic
+    let bad_sig: Vec<u8> = base.clone()
+    bad_sig[0u64] = 0x89u8
+    assert ({ let _ = PsdHeader.parse(bad_sig.view_of())?; false } catch {
+        PsdError.InvalidSignature { .. } => true, _ => ?,
+    })
+
+    // Bad version 3
+    let bad_ver: Vec<u8> = base.clone()
+    bad_ver[5u64] = 3u8
+    assert ({ let _ = PsdHeader.parse(bad_ver.view_of())?; false } catch {
+        PsdError.InvalidVersion { version } => version == 3u16, _ => ?,
+    })
+
+    // Non-zero reserved byte
+    let bad_res: Vec<u8> = base.clone()
+    bad_res[9u64] = 1u8
+    assert ({ let _ = PsdHeader.parse(bad_res.view_of())?; false } catch {
+        PsdError.InvalidReserved => true, _ => ?,
+    })
+
+    // Channel count 0 and 57
+    let bad_ch0: Vec<u8> = base.clone()
+    bad_ch0[13u64] = 0u8
+    assert ({ let _ = PsdHeader.parse(bad_ch0.view_of())?; false } catch {
+        PsdError.InvalidChannelCount { channel_count } => channel_count == 0u16, _ => ?,
+    })
+    let bad_ch57: Vec<u8> = base.clone()
+    bad_ch57[13u64] = 57u8
+    assert ({ let _ = PsdHeader.parse(bad_ch57.view_of())?; false } catch {
+        PsdError.InvalidChannelCount { channel_count } => channel_count == 57u16, _ => ?,
+    })
+
+    // PSD dimension > 30_000 rejected, PSB allows up to 300_000, > 300_000 rejected
+    let bad_dim: Vec<u8> = base.clone()
+    let bds: [u8] = bad_dim.view_of_mut()
+    std.bytes.store_u32_be_slice(mut bds, 18u64, 30_001u32)
+    assert ({ let _ = PsdHeader.parse(bad_dim.view_of())?; false } catch {
+        PsdError.InvalidDimensions { width, .. } => width == 30_001u32, _ => ?,
+    })
+    let psb_ok: Vec<u8> = bad_dim.clone()
+    psb_ok[5u64] = 2u8
+    assert PsdHeader.parse(psb_ok.view_of())?.width == 30_001u32
+    let psb_too_big: Vec<u8> = psb_ok.clone()
+    let pbs: [u8] = psb_too_big.view_of_mut()
+    std.bytes.store_u32_be_slice(mut pbs, 14u64, 300_001u32)
+    assert ({ let _ = PsdHeader.parse(psb_too_big.view_of())?; false } catch {
+        PsdError.InvalidDimensions { height, .. } => height == 300_001u32, _ => ?,
+    })
+
+    // Invalid depth 24
+    let bad_depth: Vec<u8> = base.clone()
+    bad_depth[23u64] = 24u8
+    assert ({ let _ = PsdHeader.parse(bad_depth.view_of())?; false } catch {
+        PsdError.InvalidDepth { depth } => depth == 24u16, _ => ?,
+    })
+
+    // Invalid color mode 5
+    let bad_cm: Vec<u8> = base.clone()
+    bad_cm[25u64] = 5u8
+    assert ({ let _ = PsdHeader.parse(bad_cm.view_of())?; false } catch {
+        PsdError.InvalidColorMode { color_mode } => color_mode == 5u16, _ => ?,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 2. PackBits RLE & ZIP (2 & 3) Codec Tests
+// ---------------------------------------------------------------------------
+
+test "packbits_decode_runs_literals_noop_and_errors" {
+    // Repeat 4x 0xAA (257-4=253=0xFD), no-op 0x80, literal 3 bytes [1,2,3] (hdr=2), repeat 10x 0x55 (257-10=247=0xF7)
+    let encoded: [u8; 9] = [0xFDu8, 0xAAu8, 0x80u8, 0x02u8, 1u8, 2u8, 3u8, 0xF7u8, 0x55u8]
+    let out: Vec<u8> = Vec.filled<u8>(17u64, 0u8)
+    let os: [u8] = out.view_of_mut()
+    let written: u64 = packbits_decode_row(encoded, mut os)?
+    assert written == 17u64
+    assert os[0u64] == 0xAAu8 && os[3u64] == 0xAAu8
+    assert os[4u64] == 1u8 && os[5u64] == 2u8 && os[6u64] == 3u8
+    assert os[7u64] == 0x55u8 && os[16u64] == 0x55u8
+
+    // Truncated literal packet fails MalformedPackBits
+    let trunc_lit: [u8; 3] = [0x04u8, 1u8, 2u8]
+    assert ({ let _ = packbits_decode_row(trunc_lit, mut os)?; false } catch {
+        PsdError.MalformedPackBits { .. } => true, _ => ?,
+    })
+
+    // Overrunning destination fails MalformedPackBits
+    let small: Vec<u8> = Vec.filled<u8>(3u64, 0u8)
+    let ss: [u8] = small.view_of_mut()
+    let rep5: [u8; 2] = [0xFCu8, 0x77u8] // 5 repeats into 3-byte dst
+    assert ({ let _ = packbits_decode_row(rep5, mut ss)?; false } catch {
+        PsdError.MalformedPackBits { .. } => true, _ => ?,
+    })
+}
+
+test "packbits_encode_decode_roundtrip_into" {
+    let row: Vec<u8> = Vec.filled<u8>(300u64, 0u8)
+    let rs: [u8] = row.view_of_mut()
+    // Mixed runs, short pairs, long literals, 140-byte run (splits at 128+12)
+    let i: u64 = 0u64
+    while i < 140u64 { rs[i] = 0x42u8; i += 1u64 }
+    while i < 200u64 { rs[i] = (i & 0xFFu64).to_u8(); i += 1u64 }
+    while i < 210u64 { rs[i] = 0xFFu8; i += 1u64 }
+    while i < 300u64 { rs[i] = ((i * 7u64) & 0xFFu64).to_u8(); i += 1u64 }
+
+    let max_len: u64 = packbits_max_encoded_len(300u64)?
+    let enc_buf: Vec<u8> = Vec.filled<u8>(max_len, 0u8)
+    let es: [u8] = enc_buf.view_of_mut()
+    let enc_len: u64 = packbits_encode_row_into(row.view_of(), mut es)?
+    assert enc_len < 300u64
+
+    let dec_buf: Vec<u8> = Vec.filled<u8>(300u64, 0u8)
+    let ds: [u8] = dec_buf.view_of_mut()
+    let dec_len: u64 = packbits_decode_row(enc_buf.view_of()[0u64..enc_len], mut ds)?
+    assert dec_len == 300u64
+    assert slice_eq(dec_buf.view_of(), row.view_of())
+}
+
+test "zip_no_prediction_and_with_prediction_8bit_and_16bit" {
+    // 8-bit 16x8 smooth gradient
+    let raw8: Vec<u8> = Vec.filled<u8>(128u64, 0u8)
+    let r8s: [u8] = raw8.view_of_mut()
+    let i: u64 = 0u64
+    while i < 128u64 {
+        r8s[i] = ((i * 3u64) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+    let z2: Vec<u8> = zip_encode_channel(raw8.view_of(), 16u64, 8u64, .Eight, false)?
+    let d2: Vec<u8> = zip_decode_channel(z2.view_of(), 16u64, 8u64, .Eight, false)?
+    assert slice_eq(d2.view_of(), raw8.view_of())
+
+    let z3: Vec<u8> = zip_encode_channel(raw8.view_of(), 16u64, 8u64, .Eight, true)?
+    let d3: Vec<u8> = zip_decode_channel(z3.view_of(), 16u64, 8u64, .Eight, true)?
+    assert slice_eq(d3.view_of(), raw8.view_of())
+
+    // 16-bit BE 8x4 gradient with prediction
+    let raw16: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+    let r16s: [u8] = raw16.view_of_mut()
+    let k: u64 = 0u64
+    while k < 32u64 {
+        std.bytes.store_u16_be_slice(mut r16s, k * 2u64, (k * 1025u64).to_u16())
+        k += 1u64
+    }
+    let z16: Vec<u8> = zip_encode_channel(raw16.view_of(), 8u64, 4u64, .Sixteen, true)?
+    let d16: Vec<u8> = zip_decode_channel(z16.view_of(), 8u64, 4u64, .Sixteen, true)?
+    assert slice_eq(d16.view_of(), raw16.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 3. Color Mode Data (Indexed 768B Palette) & Image Resources (`"8BIM"`)
+// ---------------------------------------------------------------------------
+
+test "indexed_palette_and_image_resources_alignment" {
+    let wr: PsdWriter = PsdWriter.new(4u32, 2u32, 1u16, .Eight, .Indexed)?
+    // Build 768-byte planar palette: [R0..R255, G0..G255, B0..B255]
+    let pal: Vec<u8> = Vec.filled<u8>(768u64, 0u8)
+    let ps: [u8] = pal.view_of_mut()
+    // Entry 0: red (255, 10, 20), Entry 1: green (30, 240, 40), Entry 2: blue (50, 60, 230)
+    ps[0u64] = 255u8; ps[256u64] = 10u8; ps[512u64] = 20u8
+    ps[1u64] = 30u8;  ps[257u64] = 240u8; ps[513u64] = 40u8
+    ps[2u64] = 50u8;  ps[258u64] = 60u8;  ps[514u64] = 230u8
+    wr.set_color_mode_data(pal.view_of())
+
+    // Add resources with odd & even Pascal names and odd & even data lengths
+    wr.add_resolution_info(300u16, 150u16)?
+    wr.add_icc_profile([0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8])? // 5B odd payload
+    wr.add_resource(RES_LAYER_GROUP_IDS, [65u8, 66u8], [0u8, 1u8, 0u8, 2u8])? // 2B even name
+    wr.add_resource(RES_SLICES, [83u8], [0u8, 0u8, 0u8, 6u8, 0u8, 0u8, 0u8])? // 1B odd name, 7B odd payload
+
+    let indices: [u8; 8] = [0u8, 1u8, 2u8, 0u8, 2u8, 1u8, 0u8, 1u8]
+    wr.set_composite_planar(indices, .Rle)?
+
+    let bytes: Vec<u8> = wr.finish()?
+    let view: PsdView = PsdView.parse(bytes.view_of())?
+    assert view.color_mode() == .Indexed
+    assert view.indexed_palette_rgb(0u8) == .Some([255u8, 10u8, 20u8])
+    assert view.indexed_palette_rgb(1u8) == .Some([30u8, 240u8, 40u8])
+    assert view.indexed_palette_rgb(2u8) == .Some([50u8, 60u8, 230u8])
+
+    let .Some(res_info) = view.resolution_info()? else { assert false }
+    assert res_info.h_dpi() == 300u16 && res_info.v_dpi() == 150u16
+    let .Some(icc) = view.icc_profile()? else { assert false }
+    assert icc.len() == 5u64 && icc[4u64] == 0x05u8
+    let .Some(gids) = view.layer_group_ids()? else { assert false }
+    assert gids.len() == 4u64
+    let .Some(sl) = view.slices_data()? else { assert false }
+    assert sl.len() == 7u64
+
+    // Count all resources via ResourceIter
+    let rit: ResourceIter = view.resources()
+    let rcnt: u64 = 0u64
+    loop {
+        let .Some(_) = rit.next()? else { break }
+        rcnt += 1u64
+    }
+    assert rcnt == 4u64
+
+    let rgba: Vec<u8> = view.decode_rgba()?
+    assert rgba.len() == 32u64
+    // Pixel 0 -> entry 0
+    assert rgba[0u64] == 255u8 && rgba[1u64] == 10u8 && rgba[2u64] == 20u8 && rgba[3u64] == 255u8
+    // Pixel 1 -> entry 1
+    assert rgba[4u64] == 30u8 && rgba[5u64] == 240u8 && rgba[6u64] == 40u8 && rgba[7u64] == 255u8
+    // Pixel 2 -> entry 2
+    assert rgba[8u64] == 50u8 && rgba[9u64] == 60u8 && rgba[10u64] == 230u8 && rgba[11u64] == 255u8
+}
+
+// ---------------------------------------------------------------------------
+// 4. Multi-Layer PSD (Raw, RLE, ZIP, Unicode `luni`, `lsct`, `lfx2`, `tySh`, all BlendModes)
+// ---------------------------------------------------------------------------
+
+test "multi_layer_psd_raw_rle_zip_unicode_and_additional_info" {
+    let wr: PsdWriter = PsdWriter.new(16u32, 12u32, 4u16, .Eight, .Rgb)?
+    wr.set_merged_has_alpha(true)
+
+    let bg_rgba: Vec<u8> = make_pattern_rgba(16u32, 12u32, 1u8)
+    let sub_rgba: Vec<u8> = make_pattern_rgba(8u32, 6u32, 9u8)
+    let zip_rgba: Vec<u8> = make_pattern_rgba(10u32, 8u32, 23u8)
+
+    wr.add_layer_rgba("Bg", 0i32, 0i32, 16u32, 12u32, bg_rgba.view_of(), LayerWriteOpts.normal(.Raw))?
+    wr.add_layer_rgba("Sky", 2i32, 4i32, 8u32, 6u32, sub_rgba.view_of(), LayerWriteOpts {
+        blend_mode: .Screen,
+        opacity: 192u8,
+        visible: true,
+        clipped: false,
+        compression: .Rle,
+        include_luni: true,
+    })?
+    wr.add_layer_rgba("ZipLayer", 1i32, 3i32, 10u32, 8u32, zip_rgba.view_of(), LayerWriteOpts {
+        blend_mode: .Overlay,
+        opacity: 210u8,
+        visible: false, // hidden!
+        clipped: true,
+        compression: .ZipWithPrediction,
+        include_luni: false,
+    })?
+
+    // Add a layer with Unicode PT-BR + CJK + emoji name via `luni`, plus `lsct`, `lfx2`, `tySh`
+    let uni_name: [u8] = "Camada Café 日本語 🎨"
+    let uni_vec: Vec<u8> = Vec.filled<u8>(uni_name.len(), 0u8)
+    let uns: [u8] = uni_vec.view_of_mut()
+    let _ = std.slice.copy_bytes(mut uns, uni_name)
+    let extra_blks: Vec<AdditionalInfoWriteItem> = []
+    let lfx_data: Vec<u8> = [0x00u8, 0x00u8, 0x00u8, 0x01u8]
+    let tysh_data: Vec<u8> = [0x00u8, 0x01u8, 0xAAu8, 0xBBu8]
+    extra_blks.push(AdditionalInfoWriteItem { signature: SIG_8BIM, key: ALI_LFX2, data: lfx_data })
+    extra_blks.push(AdditionalInfoWriteItem { signature: SIG_8B64, key: ALI_TYSH, data: tysh_data })
+    wr.add_layer_spec(LayerWriteSpec {
+        name: uni_vec,
+        top: 0i32, left: 0i32, bottom: 0i32, right: 0i32,
+        blend_mode: .PassThrough,
+        opacity: 255u8,
+        clipping: 0u8,
+        flags: LAYER_FLAG_TRANSPARENCY_PROTECTED | LAYER_FLAG_OBSOLETE,
+        include_luni: true,
+        divider_type: .Some(.OpenFolder),
+        channels: [],
+        extra_blocks: extra_blks,
+    })
+
+    wr.set_composite_rgba(bg_rgba.view_of(), .Rle)?
+    let raw_psd: Vec<u8> = wr.finish()?
+
+    let view: PsdView = PsdView.parse(raw_psd.view_of())?
+    assert view.width() == 16u32 && view.height() == 12u32
+    assert view.layer_count()? == 4u16
+    assert view.merged_has_alpha()?
+    assert view.composite_compression()? == .Rle
+
+    // Verify composite pixel equality
+    let dec_comp: Vec<u8> = view.decode_rgba()?
+    assert slice_eq(dec_comp.view_of(), bg_rgba.view_of())
+
+    // Stream layers
+    let lit: LayerIter = view.layers()?
+    let .Some(l0) = lit.next()? else { assert false }
+    assert slice_eq(l0.pascal_name, "Bg")
+    assert l0.is_visible() && !l0.is_clipped() && l0.opacity == 255u8
+    assert l0.blend_mode == .Normal
+    assert l0.channel_compression(.Red)? == .Some(.Raw)
+    assert slice_eq(view.decode_layer_rgba(l0)?.view_of(), bg_rgba.view_of())
+
+    let .Some(l1) = lit.next()? else { assert false }
+    assert l1.name_utf8()? == "Sky"
+    assert l1.has_unicode_name
+    assert l1.top == 2i32 && l1.left == 4i32 && l1.width() == 8u32 && l1.height() == 6u32
+    assert l1.blend_mode == .Screen && l1.opacity == 192u8 && l1.is_visible()
+    assert l1.channel_compression(.Red)? == .Some(.Rle)
+    // Verify tight bounds decode equals sub_rgba
+    let tight: Vec<u8> = Vec.filled<u8>(8u64 * 6u64 * 4u64, 0u8)
+    let scr: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+    let ts: [u8] = tight.view_of_mut()
+    let ss: [u8] = scr.view_of_mut()
+    view.decode_layer_bounds_rgba_into(l1, mut ts, mut ss)?
+    assert slice_eq(tight.view_of(), sub_rgba.view_of())
+    // Verify full canvas decode places pixel (0,0) at canvas (4,2) and leaves (0,0) transparent
+    let full1: Vec<u8> = view.decode_layer_rgba(l1)?
+    assert full1[0u64] == 0u8 && full1[3u64] == 0u8
+    let at_4_2: u64 = (2u64 * 16u64 + 4u64) << 2u64
+    assert full1[at_4_2] == sub_rgba[0u64] && full1[at_4_2 + 1u64] == sub_rgba[1u64]
+        && full1[at_4_2 + 2u64] == sub_rgba[2u64] && full1[at_4_2 + 3u64] == sub_rgba[3u64]
+
+    let .Some(l2) = lit.next()? else { assert false }
+    assert !l2.is_visible() && l2.is_hidden() && l2.is_clipped()
+    assert l2.blend_mode == .Overlay && l2.opacity == 210u8
+    assert l2.channel_compression(.Red)? == .Some(.ZipWithPrediction)
+    let tight2: Vec<u8> = Vec.filled<u8>(10u64 * 8u64 * 4u64, 0u8)
+    let t2s: [u8] = tight2.view_of_mut()
+    view.decode_layer_bounds_rgba_into(l2, mut t2s, mut ss)?
+    assert slice_eq(tight2.view_of(), zip_rgba.view_of())
+
+    let .Some(l3) = lit.next()? else { assert false }
+    assert l3.name_utf8()? == "Camada Café 日本語 🎨"
+    assert l3.divider_type == .Some(.OpenFolder)
+    assert l3.is_group_marker()
+    assert l3.transparency_protected() && l3.is_obsolete()
+    let .Some(lfx) = l3.find_additional_info(ALI_LFX2)? else { assert false }
+    assert lfx.len() == 4u64 && lfx[3u64] == 1u8
+    let .Some(tysh) = l3.find_additional_info(ALI_TYSH)? else { assert false }
+    assert tysh.len() == 4u64 && tysh[2u64] == 0xAAu8 && tysh[3u64] == 0xBBu8
+
+    assert lit.next()? is .None
+}
+
+// ---------------------------------------------------------------------------
+// 5. PSB (v2 Large Document Format) Full Round-Trip (8B Lengths & u32 RLE Counts)
+// ---------------------------------------------------------------------------
+
+test "psb_v2_roundtrip_rle_and_raw" {
+    let wr: PsdWriter = PsdWriter.new_psb(24u32, 16u32, 4u16, .Eight, .Rgb)?
+    let p0: Vec<u8> = make_pattern_rgba(24u32, 16u32, 5u8)
+    let p1: Vec<u8> = make_pattern_rgba(12u32, 8u32, 17u8)
+    wr.add_layer_rgba("PSB_Base", 0i32, 0i32, 24u32, 16u32, p0.view_of(), LayerWriteOpts.normal(.Rle))?
+    wr.add_layer_rgba("PSB_Top", 4i32, 6i32, 12u32, 8u32, p1.view_of(), LayerWriteOpts {
+        blend_mode: .Multiply,
+        opacity: 200u8,
+        visible: true,
+        clipped: false,
+        compression: .Rle,
+        include_luni: true,
+    })?
+    wr.set_composite_rgba(p0.view_of(), .Rle)?
+    let psb_bytes: Vec<u8> = wr.finish()?
+
+    let view: PsdView = PsdView.parse(psb_bytes.view_of())?
+    assert view.is_psb()
+    assert view.header.version == .Psb
+    assert view.layer_count()? == 2u16
+    assert slice_eq(view.decode_rgba()?.view_of(), p0.view_of())
+
+    let lit: LayerIter = view.layers()?
+    let .Some(l0) = lit.next()? else { assert false }
+    assert slice_eq(view.decode_layer_rgba(l0)?.view_of(), p0.view_of())
+    let .Some(l1) = lit.next()? else { assert false }
+    assert l1.name_utf8()? == "PSB_Top"
+    let tight: Vec<u8> = Vec.filled<u8>(12u64 * 8u64 * 4u64, 0u8)
+    let scr: Vec<u8> = Vec.filled<u8>(96u64, 0u8)
+    let ts: [u8] = tight.view_of_mut()
+    let ss: [u8] = scr.view_of_mut()
+    view.decode_layer_bounds_rgba_into(l1, mut ts, mut ss)?
+    assert slice_eq(tight.view_of(), p1.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 6. Layer Off-Canvas Clipping (Negative top/left & right/bottom > canvas)
+// ---------------------------------------------------------------------------
+
+test "layer_off_canvas_clipping_is_safe_and_exact" {
+    let wr: PsdWriter = PsdWriter.new(8u32, 8u32, 4u16, .Eight, .Rgb)?
+    // Layer starts at (-2, -2) with size 6x6 -> overlaps canvas [0..4, 0..4]
+    let sub: Vec<u8> = make_pattern_rgba(6u32, 6u32, 41u8)
+    wr.add_layer_rgba("Shifted", -2i32, -2i32, 6u32, 6u32, sub.view_of(), LayerWriteOpts.normal(.Rle))?
+    // Layer completely off-screen at (20, 20)
+    let far: Vec<u8> = make_solid_rgba(4u32, 4u32, 99u8, 88u8, 77u8, 255u8)
+    wr.add_layer_rgba("Offscreen", 20i32, 20i32, 4u32, 4u32, far.view_of(), LayerWriteOpts.normal(.Raw))?
+    wr.set_composite_rgba(make_solid_rgba(8u32, 8u32, 0u8, 0u8, 0u8, 255u8).view_of(), .Raw)?
+
+    let bytes: Vec<u8> = wr.finish()?
+    let view: PsdView = PsdView.parse(bytes.view_of())?
+    let lit: LayerIter = view.layers()?
+    let .Some(l0) = lit.next()? else { assert false }
+    let canvas: Vec<u8> = view.decode_layer_rgba(l0)?
+    // Canvas pixel (0,0) must equal layer pixel (2,2)
+    let src_2_2: u64 = (2u64 * 6u64 + 2u64) << 2u64
+    assert canvas[0u64] == sub[src_2_2] && canvas[1u64] == sub[src_2_2 + 1u64]
+        && canvas[2u64] == sub[src_2_2 + 2u64] && canvas[3u64] == sub[src_2_2 + 3u64]
+    // Canvas pixel (5,5) is outside [-2..4) so transparent
+    let dst_5_5: u64 = (5u64 * 8u64 + 5u64) << 2u64
+    assert canvas[dst_5_5 + 3u64] == 0u8
+
+    let .Some(l1) = lit.next()? else { assert false }
+    let canvas1: Vec<u8> = view.decode_layer_rgba(l1)?
+    assert canvas1[0u64] == 0u8 && canvas1[3u64] == 0u8
+}
+
+// ---------------------------------------------------------------------------
+// 7. Color Modes & Depths (Grayscale 8/16, Bitmap 1-bit, CMYK, RGB 16/32-bit, ZIP Composite)
+// ---------------------------------------------------------------------------
+
+test "color_modes_grayscale_bitmap_cmyk_and_rgb16_zip" {
+    // 1-bit Bitmap 8x1: byte 0b1010_0000 -> pixel 0 black (0), pixel 1 white (255), pixel 2 black (0)
+    let wb: PsdWriter = PsdWriter.new(8u32, 1u32, 1u16, .One, .Bitmap)?
+    wb.set_composite_planar([0xA0u8], .Raw)?
+    let vb: PsdView = PsdView.parse(wb.finish()?.view_of())?
+    let rb: Vec<u8> = vb.decode_rgba()?
+    assert rb[0u64] == 0u8 && rb[3u64] == 255u8
+    assert rb[4u64] == 255u8 && rb[7u64] == 255u8
+    assert rb[8u64] == 0u8 && rb[12u64] == 255u8
+
+    // Grayscale 16-bit 2x1: [0x8000, 0xFF00] -> [128, 255]
+    let wg: PsdWriter = PsdWriter.new(2u32, 1u32, 1u16, .Sixteen, .Grayscale)?
+    wg.set_composite_planar([0x80u8, 0x00u8, 0xFFu8, 0x00u8], .ZipWithPrediction)?
+    let vg: PsdView = PsdView.parse(wg.finish()?.view_of())?
+    let rg: Vec<u8> = vg.decode_rgba()?
+    assert rg[0u64] == 128u8 && rg[1u64] == 128u8 && rg[2u64] == 128u8 && rg[3u64] == 255u8
+    assert rg[4u64] == 255u8 && rg[5u64] == 255u8 && rg[6u64] == 255u8 && rg[7u64] == 255u8
+
+    // CMYK 8-bit 1x1: C=255, M=0, Y=0, K=255 -> pure cyan inverted -> R=255, G=0, B=0
+    let wc: PsdWriter = PsdWriter.new(1u32, 1u32, 4u16, .Eight, .Cmyk)?
+    wc.set_composite_planar([255u8, 0u8, 0u8, 255u8], .Raw)?
+    let vc: PsdView = PsdView.parse(wc.finish()?.view_of())?
+    let rc: Vec<u8> = vc.decode_rgba()?
+    assert rc[0u64] == 255u8 && rc[1u64] == 0u8 && rc[2u64] == 0u8 && rc[3u64] == 255u8
+
+    // RGB 32-bit float 1x1: R=0.5, G=1.0, B=0.0
+    let wf: PsdWriter = PsdWriter.new(1u32, 1u32, 3u16, .ThirtyTwo, .Rgb)?
+    let fp: Vec<u8> = Vec.filled<u8>(12u64, 0u8)
+    let fps: [u8] = fp.view_of_mut()
+    std.bytes.store_u32_be_slice(mut fps, 0u64, (0.5f32).to_bits())
+    std.bytes.store_u32_be_slice(mut fps, 4u64, (1.0f32).to_bits())
+    std.bytes.store_u32_be_slice(mut fps, 8u64, (0.0f32).to_bits())
+    wf.set_composite_planar(fp.view_of(), .ZipNoPrediction)?
+    let vf: PsdView = PsdView.parse(wf.finish()?.view_of())?
+    let rf: Vec<u8> = vf.decode_rgba()?
+    assert rf[0u64] == 128u8 && rf[1u64] == 255u8 && rf[2u64] == 0u8 && rf[3u64] == 255u8
+}
+
+// ---------------------------------------------------------------------------
+// 8. Layer Compositor (`flatten_layers_rgba_into`): Blend Modes, Opacity, Visibility & Clipping
+// ---------------------------------------------------------------------------
+
+test "compositor_normal_multiply_screen_overlay_opacity_visibility_clipping" {
+    // 1. Normal + Multiply + Screen + Overlay + hidden layer
+    let wr: PsdWriter = PsdWriter.new(4u32, 4u32, 4u16, .Eight, .Rgb)?
+    // Base (bottom): solid (200, 100, 50, 255)
+    wr.add_layer_rgba("Base", 0i32, 0i32, 4u32, 4u32,
+        make_solid_rgba(4u32, 4u32, 200u8, 100u8, 50u8, 255u8).view_of(),
+        LayerWriteOpts.normal(.Raw))?
+    // Multiply 2x4 on left half with solid (128, 255, 0, 255) -> (100, 100, 0, 255)
+    wr.add_layer_rgba("Mul", 0i32, 0i32, 2u32, 4u32,
+        make_solid_rgba(2u32, 4u32, 128u8, 255u8, 0u8, 255u8).view_of(),
+        LayerWriteOpts { blend_mode: .Multiply, opacity: 255u8, visible: true, clipped: false, compression: .Rle, include_luni: false })?
+    // Screen on pixel (2,0) with (255, 0, 0, 255) -> R=255, G=100, B=50
+    wr.add_layer_rgba("Scrn", 0i32, 2i32, 1u32, 1u32,
+        make_solid_rgba(1u32, 1u32, 255u8, 0u8, 0u8, 255u8).view_of(),
+        LayerWriteOpts { blend_mode: .Screen, opacity: 255u8, visible: true, clipped: false, compression: .Raw, include_luni: false })?
+    // Overlay on pixel (3,0) with (255, 255, 255, 255) -> cb>=0.5 -> 1.0 (R=255), cb<0.5 -> 2*cb*1.0 (G=200, B=100)
+    wr.add_layer_rgba("Over", 0i32, 3i32, 1u32, 1u32,
+        make_solid_rgba(1u32, 1u32, 255u8, 255u8, 255u8, 255u8).view_of(),
+        LayerWriteOpts { blend_mode: .Overlay, opacity: 255u8, visible: true, clipped: false, compression: .Raw, include_luni: false })?
+    // Hidden red layer covering entire canvas -> MUST BE IGNORED
+    wr.add_layer_rgba("Hidden", 0i32, 0i32, 4u32, 4u32,
+        make_solid_rgba(4u32, 4u32, 255u8, 0u8, 0u8, 255u8).view_of(),
+        LayerWriteOpts { blend_mode: .Normal, opacity: 255u8, visible: false, clipped: false, compression: .Raw, include_luni: false })?
+
+    let view: PsdView = PsdView.parse(wr.finish()?.view_of())?
+    let flat: Vec<u8> = view.flatten_layers_rgba()?
+    // (0,0): Multiply (200*128/255 ≈ 100, 100, 0, 255)
+    assert flat[0u64] >= 99u8 && flat[0u64] <= 101u8
+    assert flat[1u64] == 100u8 && flat[2u64] == 0u8 && flat[3u64] == 255u8
+    // (2,0): Screen -> (255, 100, 50, 255)
+    assert flat[8u64] == 255u8 && flat[9u64] == 100u8 && flat[10u64] == 50u8 && flat[11u64] == 255u8
+    // (3,0): Overlay -> (255, 200, 100, 255)
+    assert flat[12u64] == 255u8
+    assert flat[13u64] >= 199u8 && flat[13u64] <= 201u8
+    assert flat[14u64] >= 99u8 && flat[14u64] <= 101u8
+    assert flat[15u64] == 255u8
+
+    // 2. Clipping mask test: clipped layer only paints where base layer has alpha > 0
+    let wc: PsdWriter = PsdWriter.new(4u32, 1u32, 4u16, .Eight, .Rgb)?
+    // Base has alpha=255 at x=0..2, alpha=0 at x=2..4
+    let base_px: [u8; 16] = [
+        10u8, 10u8, 10u8, 255u8,
+        10u8, 10u8, 10u8, 255u8,
+        10u8, 10u8, 10u8, 0u8,
+        10u8, 10u8, 10u8, 0u8,
+    ]
+    wc.add_layer_rgba("MaskBase", 0i32, 0i32, 4u32, 1u32, base_px, LayerWriteOpts.normal(.Raw))?
+    // Clipped green layer covers all 4 pixels, but x=2,3 MUST stay transparent because base alpha == 0!
+    wc.add_layer_rgba("Clipped", 0i32, 0i32, 4u32, 1u32,
+        make_solid_rgba(4u32, 1u32, 0u8, 255u8, 0u8, 255u8).view_of(),
+        LayerWriteOpts { blend_mode: .Normal, opacity: 255u8, visible: true, clipped: true, compression: .Raw, include_luni: false })?
+    let vc: PsdView = PsdView.parse(wc.finish()?.view_of())?
+    let fc: Vec<u8> = vc.flatten_layers_rgba()?
+    assert fc[1u64] == 255u8 && fc[3u64] == 255u8
+    assert fc[5u64] == 255u8 && fc[7u64] == 255u8
+    assert fc[8u64] == 0u8 && fc[9u64] == 0u8 && fc[11u64] == 0u8
+    assert fc[12u64] == 0u8 && fc[13u64] == 0u8 && fc[15u64] == 0u8
+}
+
+// ---------------------------------------------------------------------------
+// 9. All 28 BlendMode Keys Round-Trip & Empty Layers Fallback
+// ---------------------------------------------------------------------------
+
+test "all_28_blend_modes_roundtrip" {
+    let modes: [BlendMode; 28] = [
+        .PassThrough, .Normal, .Dissolve, .Darken, .Multiply, .ColorBurn, .LinearBurn,
+        .DarkerColor, .Lighten, .Screen, .ColorDodge, .LinearDodge, .LighterColor, .Overlay,
+        .SoftLight, .HardLight, .VividLight, .LinearLight, .PinLight, .HardMix, .Difference,
+        .Exclusion, .Subtract, .Divide, .Hue, .Saturation, .Color, .Luminosity,
+    ]
+    let i: u64 = 0u64
+    while i < 28u64 {
+        let m: BlendMode = modes[i]
+        let key: u32 = m.to_key()
+        assert BlendMode.from_key(key) == .Some(m)
+        assert m.to_index() == i.to_u8()
+        i += 1u64
+    }
+    assert BlendMode.from_key(0x5858_5858u32) is .None
+}
+
+test "empty_layers_flatten_falls_back_to_composite" {
+    let wr: PsdWriter = PsdWriter.new(4u32, 4u32, 3u16, .Eight, .Rgb)?
+    let comp: Vec<u8> = make_solid_rgba(4u32, 4u32, 42u8, 84u8, 126u8, 255u8)
+    wr.set_composite_rgba(comp.view_of(), .Rle)?
+    let view: PsdView = PsdView.parse(wr.finish()?.view_of())?
+    assert view.layer_count()? == 0u16
+    let flat: Vec<u8> = view.flatten_layers_rgba()?
+    assert slice_eq(flat.view_of(), comp.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 10. Additional Edge Cases: 32-bit ZIP Prediction, Hidden Clipping Base,
+//     3-Channel RGB Layer, UTF-16 Surrogates, and Malformed Section Errors
+// ---------------------------------------------------------------------------
+
+test "zip_with_prediction_32bit_float_byte_plane_roundtrip" {
+    // 4x2 32-bit float samples
+    let raw: Vec<u8> = Vec.filled<u8>(32u64, 0u8)
+    let rs: [u8] = raw.view_of_mut()
+    let vals: [f32; 8] = [0.0f32, 0.25f32, 0.5f32, 1.0f32, 0.125f32, 0.75f32, 0.9f32, 0.33f32]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        std.bytes.store_u32_be_slice(mut rs, i * 4u64, vals[i].to_bits())
+        i += 1u64
+    }
+    let z: Vec<u8> = zip_encode_channel(raw.view_of(), 4u64, 2u64, .ThirtyTwo, true)?
+    let d: Vec<u8> = zip_decode_channel(z.view_of(), 4u64, 2u64, .ThirtyTwo, true)?
+    assert slice_eq(d.view_of(), raw.view_of())
+}
+
+test "add_layer_rgb_opaque_and_hidden_clipping_base_hides_children" {
+    let wr: PsdWriter = PsdWriter.new(4u32, 2u32, 3u16, .Eight, .Rgb)?
+    // 3-channel RGB layer (no alpha channel) -> must decode opaque A=255
+    let rgb: Vec<u8> = Vec.filled<u8>(4u64 * 2u64 * 3u64, 0u8)
+    let rgbs: [u8] = rgb.view_of_mut()
+    let i: u64 = 0u64
+    while i < 8u64 {
+        rgbs[i * 3u64] = 30u8
+        rgbs[i * 3u64 + 1u64] = 60u8
+        rgbs[i * 3u64 + 2u64] = 90u8
+        i += 1u64
+    }
+    wr.add_layer_rgb("OpaqueBg", 0i32, 0i32, 4u32, 2u32, rgb.view_of(), LayerWriteOpts.normal(.Rle))?
+    // Hidden clipping base
+    wr.add_layer_rgba("HiddenBase", 0i32, 0i32, 4u32, 2u32,
+        make_solid_rgba(4u32, 2u32, 255u8, 0u8, 0u8, 255u8).view_of(),
+        LayerWriteOpts { blend_mode: .Normal, opacity: 255u8, visible: false, clipped: false, compression: .Raw, include_luni: false })?
+    // Visible clipped layer on top of hidden base -> MUST NOT APPEAR
+    wr.add_layer_rgba("ClippedChild", 0i32, 0i32, 4u32, 2u32,
+        make_solid_rgba(4u32, 2u32, 0u8, 255u8, 0u8, 255u8).view_of(),
+        LayerWriteOpts { blend_mode: .Normal, opacity: 255u8, visible: true, clipped: true, compression: .Raw, include_luni: false })?
+
+    let view: PsdView = PsdView.parse(wr.finish()?.view_of())?
+    let lit: LayerIter = view.layers()?
+    let .Some(bg) = lit.next()? else { assert false }
+    assert bg.channel_count == 3u16
+    assert bg.find_channel_slice(.TransparencyMask) is .None
+    let bg_rgba: Vec<u8> = view.decode_layer_rgba(bg)?
+    assert bg_rgba[0u64] == 30u8 && bg_rgba[1u64] == 60u8 && bg_rgba[2u64] == 90u8 && bg_rgba[3u64] == 255u8
+
+    let flat: Vec<u8> = view.flatten_layers_rgba()?
+    // ClippedChild was hidden because HiddenBase is hidden -> stays OpaqueBg color (30,60,90,255)
+    assert flat[0u64] == 30u8 && flat[1u64] == 60u8 && flat[2u64] == 90u8 && flat[3u64] == 255u8
+}
+
+test "compositor_opacity_and_additional_blend_modes" {
+    let dst: [u8; 4] = [100u8, 150u8, 200u8, 255u8]
+    let src: [u8; 4] = [200u8, 50u8, 100u8, 255u8]
+
+    // Normal 50% opacity (eff_alpha = 128)
+    let norm50: [u8; 4] = blend_pixel_rgba(src, dst, .Normal, 128u8)
+    assert norm50[0u64] >= 149u8 && norm50[0u64] <= 151u8
+    assert norm50[1u64] >= 99u8 && norm50[1u64] <= 101u8
+    assert norm50[3u64] == 255u8
+
+    // Darken -> min(dst, src) = (100, 50, 100)
+    let dk: [u8; 4] = blend_pixel_rgba(src, dst, .Darken, 255u8)
+    assert dk[0u64] == 100u8 && dk[1u64] == 50u8 && dk[2u64] == 100u8
+
+    // Lighten -> max(dst, src) = (200, 150, 200)
+    let lt: [u8; 4] = blend_pixel_rgba(src, dst, .Lighten, 255u8)
+    assert lt[0u64] == 200u8 && lt[1u64] == 150u8 && lt[2u64] == 200u8
+
+    // Difference -> |dst - src| = (100, 100, 100)
+    let df: [u8; 4] = blend_pixel_rgba(src, dst, .Difference, 255u8)
+    assert df[0u64] == 100u8 && df[1u64] == 100u8 && df[2u64] == 100u8
+
+    // Transparent backdrop preserves source color with eff_alpha
+    let over_empty: [u8; 4] = blend_pixel_rgba(src, [0u8, 0u8, 0u8, 0u8], .Multiply, 180u8)
+    assert over_empty[0u64] == 200u8 && over_empty[1u64] == 50u8 && over_empty[2u64] == 100u8 && over_empty[3u64] == 180u8
+}
+
+test "error_rejection_truncated_sections_bad_resources_and_buffers" {
+    let wr: PsdWriter = PsdWriter.new(4u32, 4u32, 3u16, .Eight, .Rgb)?
+    wr.add_resolution_info(72u16, 72u16)?
+    wr.set_composite_rgba(make_solid_rgba(4u32, 4u32, 1u8, 2u8, 3u8, 255u8).view_of(), .Raw)?
+    let valid: Vec<u8> = wr.finish()?
+
+    // Truncate right after header -> Truncated on color_mode length
+    assert ({ let _ = PsdView.parse(valid.view_of()[0u64..28u64])?; false } catch {
+        PsdError.Truncated { .. } => true, _ => ?,
+    })
+
+    // Corrupt Color Mode Data length beyond EOF -> SectionOutOfBounds
+    let bad_cm: Vec<u8> = valid.clone()
+    let bcms: [u8] = bad_cm.view_of_mut()
+    std.bytes.store_u32_be_slice(mut bcms, 26u64, 999_999u32)
+    assert ({ let _ = PsdView.parse(bad_cm.view_of())?; false } catch {
+        PsdError.SectionOutOfBounds { section, .. } => section == SECTION_COLOR_MODE, _ => ?,
+    })
+
+    // Corrupt Image Resource signature "8BIM" -> InvalidResourceSignature
+    let bad_res: Vec<u8> = valid.clone()
+    bad_res[34u64] = 0x58u8 // 'X' instead of '8'
+    let vr: PsdView = PsdView.parse(bad_res.view_of())?
+    assert ({ let _ = vr.resolution_info()?; false } catch {
+        PsdError.InvalidResourceSignature { .. } => true, _ => ?,
+    })
+
+    // Output buffer too small -> BufferTooSmall
+    let v_ok: PsdView = PsdView.parse(valid.view_of())?
+    let tiny: Vec<u8> = Vec.filled<u8>(8u64, 0u8)
+    let scr: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+    let ts: [u8] = tiny.view_of_mut()
+    let ss: [u8] = scr.view_of_mut()
+    assert ({ v_ok.decode_rgba_into(mut ts, mut ss)?; false } catch {
+        PsdError.BufferTooSmall { needed, available } => needed == 64u64 && available == 8u64, _ => ?,
+    })
+}
+
+test "global_layer_mask_info_parser" {
+    let raw: [u8; 13] = [
+        0x00u8, 0x00u8, // overlay_color_space = 0 (RGB)
+        0xFFu8, 0xFFu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, // R=65535, G=0, B=0, A=0
+        0x00u8, 0x32u8, // opacity = 50%
+        0x80u8,         // kind = 128 (use value per layer)
+    ]
+    let gm: GlobalLayerMaskInfo = GlobalLayerMaskInfo.parse(raw)?
+    assert gm.overlay_color_space == 0u16
+    assert gm.color_components[0u64] == 65535u16
+    assert gm.opacity == 50u16
+    assert gm.kind == 128u8
+}

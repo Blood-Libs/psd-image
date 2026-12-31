@@ -1,0 +1,384 @@
+/// Zero-allocation Photoshop layer alpha compositor (`flatten_layers_rgba_into`)
+/// supporting Normal, Multiply, Screen, Overlay (plus Darken, Lighten, ColorBurn,
+/// LinearBurn, ColorDodge, LinearDodge, HardLight, SoftLight, Difference, Exclusion,
+/// Subtract, Divide), layer opacity, visibility, folder markers, and clipping masks.
+namespace psd_image
+
+@inline(always)
+priv fn clamp01(x: f32) -> f32 {
+    if x <= 0.0f32 { 0.0f32 } else if x >= 1.0f32 { 1.0f32 } else { x }
+}
+
+@inline(always)
+priv fn f32_to_u8_round(x: f32) -> u8 {
+    let c: f32 = clamp01(x) * 255.0f32 + 0.5f32
+    if c >= 255.0f32 { 255u8 } else { c.to_u8() }
+}
+
+/// Separable W3C / Photoshop channel blend function `B(cb, cs)` for normalized `[0.0, 1.0]` inputs.
+@inline(always)
+pub fn blend_channel(mode: BlendMode, cb: f32, cs: f32) -> f32 {
+    match mode {
+        .Normal | .PassThrough | .Dissolve => cs,
+        .Darken | .DarkerColor => if cb < cs { cb } else { cs },
+        .Multiply => cb * cs,
+        .ColorBurn => {
+            if cb >= 1.0f32 {
+                1.0f32
+            } else if cs <= 0.0f32 {
+                0.0f32
+            } else {
+                clamp01(1.0f32 - (1.0f32 - cb) / cs)
+            }
+        }
+        .LinearBurn => clamp01(cb + cs - 1.0f32),
+        .Lighten | .LighterColor => if cb > cs { cb } else { cs },
+        .Screen => cb + cs - (cb * cs),
+        .ColorDodge => {
+            if cb <= 0.0f32 {
+                0.0f32
+            } else if cs >= 1.0f32 {
+                1.0f32
+            } else {
+                clamp01(cb / (1.0f32 - cs))
+            }
+        }
+        .LinearDodge => clamp01(cb + cs),
+        .Overlay => {
+            if cb < 0.5f32 {
+                2.0f32 * cb * cs
+            } else {
+                1.0f32 - 2.0f32 * (1.0f32 - cb) * (1.0f32 - cs)
+            }
+        }
+        .HardLight => {
+            if cs < 0.5f32 {
+                2.0f32 * cb * cs
+            } else {
+                1.0f32 - 2.0f32 * (1.0f32 - cb) * (1.0f32 - cs)
+            }
+        }
+        .SoftLight => {
+            let d: f32 = if cb <= 0.25f32 {
+                ((16.0f32 * cb - 12.0f32) * cb + 4.0f32) * cb
+            } else {
+                cb.sqrt()
+            }
+            if cs <= 0.5f32 {
+                cb - (1.0f32 - 2.0f32 * cs) * cb * (1.0f32 - cb)
+            } else {
+                cb + (2.0f32 * cs - 1.0f32) * (d - cb)
+            }
+        }
+        .Difference => (cb - cs).abs(),
+        .Exclusion => cb + cs - 2.0f32 * cb * cs,
+        .Subtract => clamp01(cb - cs),
+        .Divide => {
+            if cs <= 0.0f32 { 1.0f32 } else { clamp01(cb / cs) }
+        }
+        // Non-separable / exotic modes fall back cleanly to Normal
+        .VividLight | .LinearLight | .PinLight | .HardMix | .Hue | .Saturation | .Color | .Luminosity => cs,
+    }
+}
+
+/// Composite `src` pixel over `dst` backdrop pixel with `mode` and effective source alpha `eff_alpha` (`0..=255`).
+///
+/// Implements exact W3C Compositing Level 1 / Photoshop alpha compositing:
+/// - `Cs' = (1 - ab) * Cs + ab * B(Cb, Cs)`
+/// - `ao = as + ab * (1 - as)`
+/// - `Co = (as * Cs' + ab * (1 - as) * Cb) / ao`
+@inline(always)
+pub fn blend_pixel_rgba(src: [u8; 4], dst: [u8; 4], mode: BlendMode, eff_alpha: u8) -> [u8; 4] {
+    if eff_alpha == 0u8 {
+        return dst
+    }
+    let dst_a: u8 = dst[3u64]
+    if dst_a == 0u8 {
+        return [src[0u64], src[1u64], src[2u64], eff_alpha]
+    }
+    if mode == .Normal && eff_alpha == 255u8 {
+        return [src[0u64], src[1u64], src[2u64], 255u8]
+    }
+
+    let a_s: f32 = eff_alpha.to_f32() / 255.0f32
+    let a_b: f32 = dst_a.to_f32() / 255.0f32
+    let inv_as: f32 = 1.0f32 - a_s
+    let inv_ab: f32 = 1.0f32 - a_b
+    let a_o: f32 = a_s + a_b * inv_as
+    if a_o <= 0.0f32 {
+        return [0u8, 0u8, 0u8, 0u8]
+    }
+
+    let sr: f32 = src[0u64].to_f32() / 255.0f32
+    let sg: f32 = src[1u64].to_f32() / 255.0f32
+    let sb: f32 = src[2u64].to_f32() / 255.0f32
+    let dr: f32 = dst[0u64].to_f32() / 255.0f32
+    let dg: f32 = dst[1u64].to_f32() / 255.0f32
+    let db: f32 = dst[2u64].to_f32() / 255.0f32
+
+    let br: f32 = inv_ab * sr + a_b * blend_channel(mode, dr, sr)
+    let bg: f32 = inv_ab * sg + a_b * blend_channel(mode, dg, sg)
+    let bb: f32 = inv_ab * sb + a_b * blend_channel(mode, db, sb)
+
+    let inv_ao: f32 = 1.0f32 / a_o
+    let out_r: f32 = (a_s * br + a_b * inv_as * dr) * inv_ao
+    let out_g: f32 = (a_s * bg + a_b * inv_as * dg) * inv_ao
+    let out_b: f32 = (a_s * bb + a_b * inv_as * db) * inv_ao
+
+    [
+        f32_to_u8_round(out_r),
+        f32_to_u8_round(out_g),
+        f32_to_u8_round(out_b),
+        f32_to_u8_round(a_o),
+    ]
+}
+
+/// Composite one decoded scanline of a layer onto `out_rgba`, updating or reading `base_alpha`
+/// for clipping mask support. Zero heap allocations.
+@overflow(wrap)
+priv fn composite_row_onto_canvas(
+    r_row: [u8],
+    g_row: [u8],
+    b_row: [u8],
+    a_row: [u8],
+    has_alpha: bool,
+    layer: LayerView,
+    x_start: u64,
+    x_end: u64,
+    dst_x0: u64,
+    dst_y: u64,
+    psd_w: u64,
+    is_clipped: bool,
+    mut out_rgba: [u8],
+    mut base_alpha: [u8],
+) {
+    let opacity: u32 = layer.opacity.to_u32()
+    let mode: BlendMode = layer.blend_mode
+    let depth: PsdDepth = layer.depth
+    let row_px_base: u64 = dst_y * psd_w + dst_x0
+    let x: u64 = x_start
+    let px_idx: u64 = row_px_base
+    while x < x_end {
+        let sr: u8 = sample_row_to_u8(r_row, x, depth)
+        let sg: u8 = sample_row_to_u8(g_row, x, depth)
+        let sb: u8 = sample_row_to_u8(b_row, x, depth)
+        let raw_a: u32 = if has_alpha { sample_row_to_u8(a_row, x, depth).to_u32() } else { 255u32 }
+        let scaled_a: u32 = (raw_a * opacity + 127u32) / 255u32
+        let eff_a: u8 = if is_clipped {
+            let ba: u32 = base_alpha[px_idx].to_u32()
+            ((scaled_a * ba + 127u32) / 255u32).to_u8()
+        } else {
+            let a_u8: u8 = scaled_a.to_u8()
+            base_alpha[px_idx] = a_u8
+            a_u8
+        }
+
+        if eff_a > 0u8 {
+            let off: u64 = px_idx << 2u64
+            let dst: [u8; 4] = [
+                out_rgba[off],
+                out_rgba[off + 1u64],
+                out_rgba[off + 2u64],
+                out_rgba[off + 3u64],
+            ]
+            let blended: [u8; 4] = blend_pixel_rgba([sr, sg, sb, eff_a], dst, mode, eff_a)
+            let packed: u32 = blended[0u64].to_u32()
+                | (blended[1u64].to_u32() << 8u32)
+                | (blended[2u64].to_u32() << 16u32)
+                | (blended[3u64].to_u32() << 24u32)
+            std.bytes.store_u32_le_slice(mut out_rgba, off, packed)
+        }
+        x += 1u64
+        px_idx += 1u64
+    }
+}
+
+/// Flatten all visible layers in bottom-to-top painter's order into `out_rgba` (`width * height * 4` bytes).
+///
+/// - Respects layer visibility (`flags` bit 1), `opacity` (`0..=255`), `blend_mode` (`Normal`,
+///   `Multiply`, `Screen`, `Overlay`, `Darken`, `Lighten`, `Difference`, `Exclusion`, etc.),
+///   group folder markers (`lsct`/`lsdk`), and **clipping masks** (`clipping != 0` clips alpha
+///   against the most recent non-clipped base layer below; an invisible base hides its clipped layers).
+/// - If the document has no layer records (`layer_count == 0`), decodes the composite Image Data section.
+/// - Caller provides reusable `base_alpha` (`>= width * height` bytes) and `scratch` (`>= max_layer_row_bytes * 4`).
+/// - **0 heap allocations** for all Raw & PackBits RLE layers (`@budget(max_heap_allocs: 0)` proven!).
+pub fn PsdView.flatten_layers_rgba_into(
+    v: PsdView,
+    mut out_rgba: [u8],
+    mut base_alpha: [u8],
+    mut scratch: [u8],
+) fails { PsdError } {
+    let w: u64 = v.header.width.to_u64()
+    let h: u64 = v.header.height.to_u64()
+    let px_count: u64 = v.header.pixel_count()?
+    let need_out: u64 = checked_mul_u64(px_count, 4u64)?
+    if out_rgba.len() < need_out {
+        fail .BufferTooSmall { needed: need_out, available: out_rgba.len() }
+    }
+    if base_alpha.len() < px_count {
+        fail .ScratchTooSmall { needed: px_count, available: base_alpha.len() }
+    }
+
+    let lit: LayerIter = v.layers()?
+    if lit.remaining() == 0u16 {
+        v.decode_rgba_into(mut out_rgba, mut scratch)?
+        return
+    }
+
+    fill_bytes_fast(mut out_rgba[0u64..need_out], 0u8)
+    fill_bytes_fast(mut base_alpha[0u64..px_count], 0u8)
+
+    let base_visible: bool = false
+    let pw_i64: i64 = w.to_i64()
+    let ph_i64: i64 = h.to_i64()
+
+    loop {
+        let .Some(layer) = lit.next()? else { break }
+        if layer.is_group_marker() {
+            continue
+        }
+        let is_clipped: bool = layer.is_clipped()
+        if !is_clipped {
+            // New clipping base: reset base_alpha and track visibility
+            fill_bytes_fast(mut base_alpha[0u64..px_count], 0u8)
+            base_visible = layer.is_visible() && layer.opacity > 0u8 && !layer.is_empty()
+            if !base_visible {
+                continue
+            }
+        } else {
+            // Clipped layer: skip if base is invisible/empty or this layer is hidden/transparent
+            if !base_visible || !layer.is_visible() || layer.opacity == 0u8 || layer.is_empty() {
+                continue
+            }
+        }
+
+        let lw: u64 = layer.width().to_u64()
+        let lh: u64 = layer.height().to_u64()
+        let l_left: i64 = layer.left.to_i64()
+        let l_top: i64 = layer.top.to_i64()
+        let l_right: i64 = layer.right.to_i64()
+        let l_bottom: i64 = layer.bottom.to_i64()
+        if l_right <= 0i64 || l_bottom <= 0i64 || l_left >= pw_i64 || l_top >= ph_i64 {
+            continue
+        }
+        let clip_l: i64 = if l_left < 0i64 { 0i64 } else { l_left }
+        let clip_t: i64 = if l_top < 0i64 { 0i64 } else { l_top }
+        let clip_r: i64 = if l_right > pw_i64 { pw_i64 } else { l_right }
+        let clip_b: i64 = if l_bottom > ph_i64 { ph_i64 } else { l_bottom }
+        let x_start: u64 = (clip_l - l_left).to_u64()
+        let x_end: u64 = (clip_r - l_left).to_u64()
+        let y_start: u64 = (clip_t - l_top).to_u64()
+        let y_end: u64 = (clip_b - l_top).to_u64()
+        let dst_x0: u64 = clip_l.to_u64()
+        let dst_y0: u64 = clip_t.to_u64()
+
+        let row_bytes: u64 = layer.depth.row_bytes(lw)?
+        if layer_has_zip_channel(layer) {
+            let .Some(s0) = layer.find_channel_slice(.Red) else { continue }
+            let p0: Vec<u8> = decode_layer_channel_any(s0, lw, lh, layer.depth, layer.is_psb)?
+            let has_c1: bool = false
+            let p1: Vec<u8> = Vec.with_capacity<u8>(0u64)
+            if layer.find_channel_slice(.Green) is .Some(s1) {
+                p1 = decode_layer_channel_any(s1, lw, lh, layer.depth, layer.is_psb)?
+                has_c1 = true
+            }
+            let has_c2: bool = false
+            let p2: Vec<u8> = Vec.with_capacity<u8>(0u64)
+            if layer.find_channel_slice(.Blue) is .Some(s2) {
+                p2 = decode_layer_channel_any(s2, lw, lh, layer.depth, layer.is_psb)?
+                has_c2 = true
+            }
+            let has_c3: bool = false
+            let p3: Vec<u8> = Vec.with_capacity<u8>(0u64)
+            if layer.find_channel_slice(.TransparencyMask) is .Some(s3) {
+                p3 = decode_layer_channel_any(s3, lw, lh, layer.depth, layer.is_psb)?
+                has_c3 = true
+            }
+            let v0: [u8] = p0.view_of()
+            let v1: [u8] = if has_c1 { p1.view_of() } else { v0 }
+            let v2: [u8] = if has_c2 { p2.view_of() } else { v0 }
+            let v3: [u8] = if has_c3 { p3.view_of() } else { [] }
+            let y: u64 = y_start
+            while y < y_end {
+                let off: u64 = y * row_bytes
+                let r0: [u8] = v0[off..off + row_bytes]
+                let r1: [u8] = if has_c1 { v1[off..off + row_bytes] } else { r0 }
+                let r2: [u8] = if has_c2 { v2[off..off + row_bytes] } else { r0 }
+                let r3: [u8] = if has_c3 { v3[off..off + row_bytes] } else { [] }
+                composite_row_onto_canvas(
+                    r0, r1, r2, r3, has_c3, layer,
+                    x_start, x_end, dst_x0, dst_y0 + (y - y_start), w,
+                    is_clipped, mut out_rgba, mut base_alpha,
+                )
+                y += 1u64
+            }
+        } else {
+            let need_scratch: u64 = checked_mul_u64(row_bytes, 4u64)?
+            if scratch.len() < need_scratch {
+                fail .ScratchTooSmall { needed: need_scratch, available: scratch.len() }
+            }
+            let c0: LayerChanCursor = init_layer_chan_cursor(layer.find_channel_slice(.Red), lh, row_bytes, layer.is_psb)?
+            if !c0.present {
+                continue
+            }
+            let c1: LayerChanCursor = init_layer_chan_cursor(layer.find_channel_slice(.Green), lh, row_bytes, layer.is_psb)?
+            let c2: LayerChanCursor = init_layer_chan_cursor(layer.find_channel_slice(.Blue), lh, row_bytes, layer.is_psb)?
+            let c3: LayerChanCursor = init_layer_chan_cursor(layer.find_channel_slice(.TransparencyMask), lh, row_bytes, layer.is_psb)?
+
+            skip_layer_chan_rows(mut c0, y_start)?
+            skip_layer_chan_rows(mut c1, y_start)?
+            skip_layer_chan_rows(mut c2, y_start)?
+            skip_layer_chan_rows(mut c3, y_start)?
+
+            let s1: u64 = row_bytes
+            let s2: u64 = row_bytes * 2u64
+            let s3: u64 = row_bytes * 3u64
+            let s4: u64 = row_bytes * 4u64
+            let y: u64 = y_start
+            while y < y_end {
+                let (raw0, off0) = step_layer_chan_row(mut c0, y, mut scratch[0u64..s1])?
+                let (raw1, off1) = step_layer_chan_row(mut c1, y, mut scratch[s1..s2])?
+                let (raw2, off2) = step_layer_chan_row(mut c2, y, mut scratch[s2..s3])?
+                let (raw3, off3) = step_layer_chan_row(mut c3, y, mut scratch[s3..s4])?
+
+                let r0: [u8] = if raw0 { c0.raw[off0..off0 + row_bytes] } else { scratch[0u64..s1] }
+                let r1: [u8] = if !c1.present { r0 } else if raw1 { c1.raw[off1..off1 + row_bytes] } else { scratch[s1..s2] }
+                let r2: [u8] = if !c2.present { r0 } else if raw2 { c2.raw[off2..off2 + row_bytes] } else { scratch[s2..s3] }
+                let r3: [u8] = if !c3.present { [] } else if raw3 { c3.raw[off3..off3 + row_bytes] } else { scratch[s3..s4] }
+
+                composite_row_onto_canvas(
+                    r0, r1, r2, r3, c3.present, layer,
+                    x_start, x_end, dst_x0, dst_y0 + (y - y_start), w,
+                    is_clipped, mut out_rgba, mut base_alpha,
+                )
+                y += 1u64
+            }
+        }
+    }
+}
+
+/// Convenience allocating helper returning flattened RGBA8 pixels (`width * height * 4` bytes).
+pub fn PsdView.flatten_layers_rgba(v: PsdView) -> Vec<u8> fails { PsdError } {
+    let px: u64 = v.header.pixel_count()?
+    let out_len: u64 = checked_mul_u64(px, 4u64)?
+    // Determine max layer width for scratch buffer (at least document width)
+    let max_w: u64 = v.header.width.to_u64()
+    let lit: LayerIter = v.layers()?
+    loop {
+        let .Some(layer) = lit.next()? else { break }
+        let lw: u64 = layer.width().to_u64()
+        if lw > max_w {
+            max_w = lw
+        }
+    }
+    let rb: u64 = v.header.depth.row_bytes(max_w)?
+    let scr_len: u64 = checked_mul_u64(rb, 4u64)?
+    let out: Vec<u8> = Vec.filled<u8>(out_len, 0u8)
+    let base_a: Vec<u8> = Vec.filled<u8>(px, 0u8)
+    let scr: Vec<u8> = Vec.filled<u8>(if scr_len == 0u64 { 4u64 } else { scr_len }, 0u8)
+    let out_s: [u8] = out.view_of_mut()
+    let ba_s: [u8] = base_a.view_of_mut()
+    let scr_s: [u8] = scr.view_of_mut()
+    v.flatten_layers_rgba_into(mut out_s, mut ba_s, mut scr_s)?
+    out
+}

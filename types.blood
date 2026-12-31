@@ -1,0 +1,697 @@
+/// Adobe Photoshop PSD (v1) and PSB (v2 Large Document) core types, constants,
+/// 26-byte `PsdHeader`, `ColorMode`, `PsdDepth`, `Compression`, `ChannelId`,
+/// all 28 Photoshop `BlendMode`s, `SectionDivider`, `ResolutionInfo`,
+/// `ChannelInfo`, and `GlobalLayerMaskInfo`.
+namespace psd_image
+
+// ---------------------------------------------------------------------------
+// Signatures, Limits & Constants
+// ---------------------------------------------------------------------------
+
+/// File Header magic signature: `"8BPS"` (`0x38425053`).
+pub const PSD_SIGNATURE: u32 = 0x3842_5053u32
+
+/// Standard Photoshop block signature: `"8BIM"` (`0x3842494D`).
+pub const SIG_8BIM: u32 = 0x3842_494Du32
+
+/// 64-bit / alternate Additional Layer Information signature: `"8B64"` (`0x38423634`).
+pub const SIG_8B64: u32 = 0x3842_3634u32
+
+/// Fixed length of the File Header Section in bytes.
+pub const PSD_HEADER_LEN: u64 = 26u64
+
+/// Maximum channel count supported by Photoshop (`1..=56`).
+pub const PSD_MAX_CHANNELS: u16 = 56u16
+
+/// Maximum image width or height for PSD v1 (`30,000` pixels).
+pub const PSD_MAX_DIMENSION: u32 = 30_000u32
+
+/// Maximum image width or height for PSB v2 (`300,000` pixels).
+pub const PSB_MAX_DIMENSION: u32 = 300_000u32
+
+// Well-known Image Resource Block IDs (Photoshop File Formats Spec)
+pub const RES_RESOLUTION_INFO: u16 = 1005u16
+pub const RES_ALPHA_CHANNEL_NAMES: u16 = 1006u16
+pub const RES_DISPLAY_INFO_OLD: u16 = 1007u16
+pub const RES_LAYER_STATE_INFO: u16 = 1024u16
+pub const RES_LAYER_GROUP_IDS: u16 = 1026u16
+pub const RES_GRID_AND_GUIDES: u16 = 1032u16
+pub const RES_THUMBNAIL_4: u16 = 1033u16
+pub const RES_COPYRIGHT_FLAG: u16 = 1034u16
+pub const RES_URL: u16 = 1035u16
+pub const RES_THUMBNAIL_5: u16 = 1036u16
+pub const RES_ICC_PROFILE: u16 = 1039u16
+pub const RES_ICC_UNTAGGED: u16 = 1041u16
+pub const RES_LAYER_ID_GENERATOR: u16 = 1044u16
+pub const RES_UNICODE_ALPHA_NAMES: u16 = 1045u16
+pub const RES_SLICES: u16 = 1050u16
+pub const RES_VERSION_INFO: u16 = 1057u16
+pub const RES_EXIF_DATA_1: u16 = 1058u16
+pub const RES_XMP_METADATA: u16 = 1060u16
+pub const RES_LAYER_GROUPS_ENABLED: u16 = 1072u16
+
+// Well-known Additional Layer Information 4-byte keys (big-endian u32)
+pub const ALI_LUNI: u32 = 0x6C75_6E69u32 // "luni" Unicode layer name
+pub const ALI_LSCT: u32 = 0x6C73_6374u32 // "lsct" Section divider setting
+pub const ALI_LSDK: u32 = 0x6C73_646Bu32 // "lsdk" Nested section divider setting
+pub const ALI_LFX2: u32 = 0x6C66_7832u32 // "lfx2" Object-based effects layer info
+pub const ALI_TYSH: u32 = 0x7479_5368u32 // "tySh" Type tool object setting
+pub const ALI_LYID: u32 = 0x6C79_6964u32 // "lyid" Layer ID
+pub const ALI_CLBL: u32 = 0x636C_626Cu32 // "clbl" Blend clipping elements
+pub const ALI_IOPA: u32 = 0x694F_7061u32 // "iOpa" Fill opacity
+pub const ALI_LMFX: u32 = 0x6C6D_6678u32 // "lmfx" Multi-effect
+pub const ALI_LAYR: u32 = 0x4C61_7972u32 // "Layr" Layer info (PSB 8B len)
+pub const ALI_LR16: u32 = 0x4C72_3136u32 // "Lr16" 16-bit layer info (PSB 8B len)
+pub const ALI_LR32: u32 = 0x4C72_3332u32 // "Lr32" 32-bit layer info (PSB 8B len)
+pub const ALI_LMSK: u32 = 0x4C4D_736Bu32 // "LMsk" Global layer mask (PSB 8B len)
+pub const ALI_MT16: u32 = 0x4D74_3136u32 // "Mt16"
+pub const ALI_MT32: u32 = 0x4D74_3332u32 // "Mt32"
+pub const ALI_MTRN: u32 = 0x4D74_726Eu32 // "Mtrn"
+pub const ALI_ALPH: u32 = 0x416C_7068u32 // "Alph"
+pub const ALI_FMSK: u32 = 0x464D_736Bu32 // "FMsk"
+pub const ALI_LNK2: u32 = 0x6C6E_6B32u32 // "lnk2"
+pub const ALI_FEID: u32 = 0x4645_6964u32 // "FEid"
+pub const ALI_FXID: u32 = 0x4658_6964u32 // "FXid"
+pub const ALI_PXSD: u32 = 0x5078_5344u32 // "PxSD"
+pub const ALI_LNKE: u32 = 0x6C6E_6B45u32 // "lnkE"
+pub const ALI_EXTD: u32 = 0x6578_7464u32 // "extd"
+pub const ALI_CINF: u32 = 0x6369_6E66u32 // "cinf"
+pub const ALI_ARTD: u32 = 0x6172_7464u32 // "artd"
+pub const ALI_PTHS: u32 = 0x7074_6873u32 // "pths"
+pub const ALI_PXSC: u32 = 0x5078_5363u32 // "PxSc"
+pub const ALI_C3DL: u32 = 0x6333_644Cu32 // "c3dL"
+pub const ALI_VMSK: u32 = 0x766D_736Bu32 // "vmsk"
+pub const ALI_VSMS: u32 = 0x7673_6D73u32 // "vsms"
+
+// Layer record flag bitmasks (Adobe PSD specification)
+/// Bit 0: transparency protected.
+pub const LAYER_FLAG_TRANSPARENCY_PROTECTED: u8 = 0x01u8
+/// Bit 1: when set (`1`), the layer is HIDDEN (not visible). When clear (`0`), the layer is visible.
+pub const LAYER_FLAG_HIDDEN: u8 = 0x02u8
+/// Bit 2: obsolete.
+pub const LAYER_FLAG_OBSOLETE: u8 = 0x04u8
+/// Bit 3: `1` for Photoshop 5.0+, indicates bit 4 carries meaningful information.
+pub const LAYER_FLAG_HAS_BIT4: u8 = 0x08u8
+/// Bit 4: pixel data irrelevant to appearance of document.
+pub const LAYER_FLAG_PIXEL_IRRELEVANT: u8 = 0x10u8
+
+/// Returns `true` if `key` uses an 8-byte length field in PSB (version 2) Additional Layer Info.
+@inline(always)
+pub fn is_psb_long_ali_key(key: u32) -> bool {
+    match key {
+        0x4C4D_736Bu32 // LMsk
+        | 0x4C72_3136u32 // Lr16
+        | 0x4C72_3332u32 // Lr32
+        | 0x4C61_7972u32 // Layr
+        | 0x4D74_3136u32 // Mt16
+        | 0x4D74_3332u32 // Mt32
+        | 0x4D74_726Eu32 // Mtrn
+        | 0x416C_7068u32 // Alph
+        | 0x464D_736Bu32 // FMsk
+        | 0x6C6E_6B32u32 // lnk2
+        | 0x4645_6964u32 // FEid
+        | 0x4658_6964u32 // FXid
+        | 0x5078_5344u32 // PxSD
+        | 0x6C6E_6B45u32 // lnkE
+        | 0x6578_7464u32 // extd
+        | 0x6369_6E66u32 // cinf
+        | 0x6172_7464u32 // artd
+        | 0x7074_6873u32 // pths
+        | 0x5078_5363u32 // PxSc
+        | 0x6333_644Cu32 => true, // c3dL
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Enums: PsdVersion, PsdDepth, ColorMode, Compression, ChannelId, BlendMode, SectionDivider
+// ---------------------------------------------------------------------------
+
+/// Container format version (`1` = PSD, `2` = PSB Large Document).
+@derive(Copy, Eq, Show)
+pub enum PsdVersion {
+    /// Standard Photoshop Document (`.psd`, version `1`).
+    Psd
+    /// Large Document Format (`.psb`, version `2`).
+    Psb
+}
+
+@inline(always)
+pub fn PsdVersion.from_u16(v: u16) -> Option<PsdVersion> {
+    match v {
+        1u16 => .Some(.Psd),
+        2u16 => .Some(.Psb),
+        _ => .None,
+    }
+}
+
+@inline(always)
+pub fn PsdVersion.to_u16(v: PsdVersion) -> u16 {
+    match v {
+        .Psd => 1u16,
+        .Psb => 2u16,
+    }
+}
+
+@inline(always)
+pub fn PsdVersion.is_psb(v: PsdVersion) -> bool {
+    match v {
+        .Psd => false,
+        .Psb => true,
+    }
+}
+
+/// Number of bits per channel (`1`, `8`, `16`, or `32`).
+@derive(Copy, Eq, Show)
+pub enum PsdDepth {
+    One
+    Eight
+    Sixteen
+    ThirtyTwo
+}
+
+@inline(always)
+pub fn PsdDepth.from_u16(d: u16) -> Option<PsdDepth> {
+    match d {
+        1u16 => .Some(.One),
+        8u16 => .Some(.Eight),
+        16u16 => .Some(.Sixteen),
+        32u16 => .Some(.ThirtyTwo),
+        _ => .None,
+    }
+}
+
+@inline(always)
+pub fn PsdDepth.to_u16(d: PsdDepth) -> u16 {
+    match d {
+        .One => 1u16,
+        .Eight => 8u16,
+        .Sixteen => 16u16,
+        .ThirtyTwo => 32u16,
+    }
+}
+
+/// Scanline byte width for a single channel of `width` pixels at depth `d`.
+@inline(always)
+pub fn PsdDepth.row_bytes(d: PsdDepth, width: u64) -> u64 fails { PsdError } {
+    match d {
+        .One => {
+            if width == 0u64 {
+                0u64
+            } else {
+                ((width - 1u64) >> 3u64) + 1u64
+            }
+        }
+        .Eight => width,
+        .Sixteen => checked_mul_u64(width, 2u64)?,
+        .ThirtyTwo => checked_mul_u64(width, 4u64)?,
+    }
+}
+
+/// Color mode stored in the 26-byte PSD/PSB header.
+@derive(Copy, Eq, Show)
+pub enum ColorMode {
+    Bitmap
+    Grayscale
+    Indexed
+    Rgb
+    Cmyk
+    Multichannel
+    Duotone
+    Lab
+}
+
+@inline(always)
+pub fn ColorMode.from_u16(m: u16) -> Option<ColorMode> {
+    match m {
+        0u16 => .Some(.Bitmap),
+        1u16 => .Some(.Grayscale),
+        2u16 => .Some(.Indexed),
+        3u16 => .Some(.Rgb),
+        4u16 => .Some(.Cmyk),
+        7u16 => .Some(.Multichannel),
+        8u16 => .Some(.Duotone),
+        9u16 => .Some(.Lab),
+        _ => .None,
+    }
+}
+
+@inline(always)
+pub fn ColorMode.to_u16(m: ColorMode) -> u16 {
+    match m {
+        .Bitmap => 0u16,
+        .Grayscale => 1u16,
+        .Indexed => 2u16,
+        .Rgb => 3u16,
+        .Cmyk => 4u16,
+        .Multichannel => 7u16,
+        .Duotone => 8u16,
+        .Lab => 9u16,
+    }
+}
+
+/// Channel or composite image compression method.
+@derive(Copy, Eq, Show)
+pub enum Compression {
+    /// Uncompressed planar raw bytes (`0`).
+    Raw
+    /// PackBits RLE per scanline (`1`).
+    Rle
+    /// Zlib/Deflate without horizontal prediction (`2`).
+    ZipNoPrediction
+    /// Zlib/Deflate with horizontal delta prediction (`3`).
+    ZipWithPrediction
+}
+
+@inline(always)
+pub fn Compression.from_u16(c: u16) -> Option<Compression> {
+    match c {
+        0u16 => .Some(.Raw),
+        1u16 => .Some(.Rle),
+        2u16 => .Some(.ZipNoPrediction),
+        3u16 => .Some(.ZipWithPrediction),
+        _ => .None,
+    }
+}
+
+@inline(always)
+pub fn Compression.to_u16(c: Compression) -> u16 {
+    match c {
+        .Raw => 0u16,
+        .Rle => 1u16,
+        .ZipNoPrediction => 2u16,
+        .ZipWithPrediction => 3u16,
+    }
+}
+
+/// Channel identifier stored in each Layer Record's Channel Information entry.
+@derive(Copy, Eq, Show)
+pub enum ChannelId {
+    /// Channel `0` (Red in RGB, Gray in Grayscale, Cyan in CMYK).
+    Red
+    /// Channel `1` (Green in RGB, Magenta in CMYK).
+    Green
+    /// Channel `2` (Blue in RGB, Yellow in CMYK).
+    Blue
+    /// Channel `-1` (Transparency mask / alpha).
+    TransparencyMask
+    /// Channel `-2` (User-supplied layer mask).
+    UserMask
+    /// Channel `-3` (Real user-supplied layer mask when both user and vector masks exist).
+    RealMask
+    /// Any other channel index (e.g. `3` for CMYK Black or spot alpha channels).
+    Other { pub id: i16 }
+}
+
+@inline(always)
+pub fn ChannelId.from_i16(id: i16) -> ChannelId {
+    match id {
+        0i16 => .Red,
+        1i16 => .Green,
+        2i16 => .Blue,
+        -1i16 => .TransparencyMask,
+        -2i16 => .UserMask,
+        -3i16 => .RealMask,
+        _ => .Other { id },
+    }
+}
+
+@inline(always)
+pub fn ChannelId.to_i16(ch: ChannelId) -> i16 {
+    match ch {
+        .Red => 0i16,
+        .Green => 1i16,
+        .Blue => 2i16,
+        .TransparencyMask => -1i16,
+        .UserMask => -2i16,
+        .RealMask => -3i16,
+        .Other { id } => id,
+    }
+}
+
+/// Maps RGBA channels to interleaved byte offset (`0=R, 1=G, 2=B, 3=A`).
+@inline(always)
+pub fn ChannelId.rgba_offset(ch: ChannelId) -> Option<u64> {
+    match ch {
+        .Red => .Some(0u64),
+        .Green => .Some(1u64),
+        .Blue => .Some(2u64),
+        .TransparencyMask => .Some(3u64),
+        .UserMask | .RealMask | .Other { .. } => .None,
+    }
+}
+
+/// All 28 Photoshop layer blend modes.
+@derive(Copy, Eq, Show)
+pub enum BlendMode {
+    PassThrough
+    Normal
+    Dissolve
+    Darken
+    Multiply
+    ColorBurn
+    LinearBurn
+    DarkerColor
+    Lighten
+    Screen
+    ColorDodge
+    LinearDodge
+    LighterColor
+    Overlay
+    SoftLight
+    HardLight
+    VividLight
+    LinearLight
+    PinLight
+    HardMix
+    Difference
+    Exclusion
+    Subtract
+    Divide
+    Hue
+    Saturation
+    Color
+    Luminosity
+}
+
+/// Decode a 4-byte big-endian Photoshop blend mode key (e.g. `"norm"`, `"mul "`, `"scrn"`, `"over"`).
+@inline(always)
+pub fn BlendMode.from_key(key: u32) -> Option<BlendMode> {
+    match key {
+        0x7061_7373u32 => .Some(.PassThrough), // "pass"
+        0x6E6F_726Du32 => .Some(.Normal),      // "norm"
+        0x6469_7373u32 => .Some(.Dissolve),    // "diss"
+        0x6461_726Bu32 => .Some(.Darken),      // "dark"
+        0x6D75_6C20u32 => .Some(.Multiply),    // "mul "
+        0x6964_6976u32 => .Some(.ColorBurn),   // "idiv"
+        0x6C62_726Eu32 => .Some(.LinearBurn),  // "lbrn"
+        0x646B_436Cu32 => .Some(.DarkerColor), // "dkCl"
+        0x6C69_7465u32 => .Some(.Lighten),     // "lite"
+        0x7363_726Eu32 => .Some(.Screen),      // "scrn"
+        0x6469_7620u32 => .Some(.ColorDodge),  // "div "
+        0x6C64_6467u32 => .Some(.LinearDodge), // "lddg"
+        0x6C67_436Cu32 => .Some(.LighterColor),// "lgCl"
+        0x6F76_6572u32 => .Some(.Overlay),     // "over"
+        0x734C_6974u32 => .Some(.SoftLight),   // "sLit"
+        0x684C_6974u32 => .Some(.HardLight),   // "hLit"
+        0x764C_6974u32 => .Some(.VividLight),  // "vLit"
+        0x6C4C_6974u32 => .Some(.LinearLight), // "lLit"
+        0x704C_6974u32 => .Some(.PinLight),    // "pLit"
+        0x684D_6978u32 => .Some(.HardMix),     // "hMix"
+        0x6469_6666u32 => .Some(.Difference),  // "diff"
+        0x736D_7564u32 => .Some(.Exclusion),   // "smud"
+        0x6673_7562u32 => .Some(.Subtract),    // "fsub"
+        0x6664_6976u32 => .Some(.Divide),      // "fdiv"
+        0x6875_6520u32 => .Some(.Hue),         // "hue "
+        0x7361_7420u32 => .Some(.Saturation),  // "sat "
+        0x636F_6C72u32 => .Some(.Color),       // "colr"
+        0x6C75_6D20u32 => .Some(.Luminosity),  // "lum "
+        _ => .None,
+    }
+}
+
+/// Encode a `BlendMode` back to its 4-byte big-endian Photoshop key.
+@inline(always)
+pub fn BlendMode.to_key(m: BlendMode) -> u32 {
+    match m {
+        .PassThrough => 0x7061_7373u32,
+        .Normal => 0x6E6F_726Du32,
+        .Dissolve => 0x6469_7373u32,
+        .Darken => 0x6461_726Bu32,
+        .Multiply => 0x6D75_6C20u32,
+        .ColorBurn => 0x6964_6976u32,
+        .LinearBurn => 0x6C62_726Eu32,
+        .DarkerColor => 0x646B_436Cu32,
+        .Lighten => 0x6C69_7465u32,
+        .Screen => 0x7363_726Eu32,
+        .ColorDodge => 0x6469_7620u32,
+        .LinearDodge => 0x6C64_6467u32,
+        .LighterColor => 0x6C67_436Cu32,
+        .Overlay => 0x6F76_6572u32,
+        .SoftLight => 0x734C_6974u32,
+        .HardLight => 0x684C_6974u32,
+        .VividLight => 0x764C_6974u32,
+        .LinearLight => 0x6C4C_6974u32,
+        .PinLight => 0x704C_6974u32,
+        .HardMix => 0x684D_6978u32,
+        .Difference => 0x6469_6666u32,
+        .Exclusion => 0x736D_7564u32,
+        .Subtract => 0x6673_7562u32,
+        .Divide => 0x6664_6976u32,
+        .Hue => 0x6875_6520u32,
+        .Saturation => 0x7361_7420u32,
+        .Color => 0x636F_6C72u32,
+        .Luminosity => 0x6C75_6D20u32,
+    }
+}
+
+/// Canonical numeric index (`0..=27`) matching Photoshop UI order and `psd 0.3.5` discriminants.
+@inline(always)
+pub fn BlendMode.to_index(m: BlendMode) -> u8 {
+    match m {
+        .PassThrough => 0u8,
+        .Normal => 1u8,
+        .Dissolve => 2u8,
+        .Darken => 3u8,
+        .Multiply => 4u8,
+        .ColorBurn => 5u8,
+        .LinearBurn => 6u8,
+        .DarkerColor => 7u8,
+        .Lighten => 8u8,
+        .Screen => 9u8,
+        .ColorDodge => 10u8,
+        .LinearDodge => 11u8,
+        .LighterColor => 12u8,
+        .Overlay => 13u8,
+        .SoftLight => 14u8,
+        .HardLight => 15u8,
+        .VividLight => 16u8,
+        .LinearLight => 17u8,
+        .PinLight => 18u8,
+        .HardMix => 19u8,
+        .Difference => 20u8,
+        .Exclusion => 21u8,
+        .Subtract => 22u8,
+        .Divide => 23u8,
+        .Hue => 24u8,
+        .Saturation => 25u8,
+        .Color => 26u8,
+        .Luminosity => 27u8,
+    }
+}
+
+/// Section divider type from `"lsct"` / `"lsdk"` Additional Layer Information blocks.
+@derive(Copy, Eq, Show)
+pub enum SectionDivider {
+    /// `0` = any other type of layer.
+    Other
+    /// `1` = open folder (group).
+    OpenFolder
+    /// `2` = closed folder (group).
+    ClosedFolder
+    /// `3` = bounding section divider (hidden end marker in Photoshop UI).
+    BoundingSection
+}
+
+@inline(always)
+pub fn SectionDivider.from_u32(v: u32) -> Option<SectionDivider> {
+    match v {
+        0u32 => .Some(.Other),
+        1u32 => .Some(.OpenFolder),
+        2u32 => .Some(.ClosedFolder),
+        3u32 => .Some(.BoundingSection),
+        _ => .None,
+    }
+}
+
+@inline(always)
+pub fn SectionDivider.to_u32(d: SectionDivider) -> u32 {
+    match d {
+        .Other => 0u32,
+        .OpenFolder => 1u32,
+        .ClosedFolder => 2u32,
+        .BoundingSection => 3u32,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Structs: PsdHeader, ResolutionInfo, ChannelInfo, GlobalLayerMaskInfo
+// ---------------------------------------------------------------------------
+
+/// Decoded 26-byte Adobe Photoshop PSD/PSB File Header Section.
+@derive(Copy, Eq, Show)
+pub struct PsdHeader {
+    /// Format version (`Psd` = 1, `Psb` = 2).
+    pub version: PsdVersion
+    /// Total channels in composite image (`1..=56`).
+    pub channel_count: u16
+    /// Image height in pixels (`1..=30_000` PSD, `1..=300_000` PSB).
+    pub height: u32
+    /// Image width in pixels (`1..=30_000` PSD, `1..=300_000` PSB).
+    pub width: u32
+    /// Bits per channel (`1`, `8`, `16`, or `32`).
+    pub depth: PsdDepth
+    /// Document color mode.
+    pub color_mode: ColorMode
+}
+
+@inline(always)
+pub fn PsdHeader.is_psb(h: PsdHeader) -> bool {
+    h.version.is_psb()
+}
+
+/// Total number of pixels (`width * height`) with overflow check.
+@inline(always)
+pub fn PsdHeader.pixel_count(h: PsdHeader) -> u64 fails { PsdError } {
+    checked_mul_u64(h.width.to_u64(), h.height.to_u64())?
+}
+
+/// Parse and validate the 26-byte PSD/PSB file header at the beginning of `data`.
+@inline(always)
+pub fn PsdHeader.parse(data: [u8]) -> PsdHeader fails { PsdError } {
+    if data.len() < PSD_HEADER_LEN {
+        fail .Truncated { needed: PSD_HEADER_LEN, available: data.len() }
+    }
+    let sig: u32 = std.bytes.load_u32_be(data, 0u64)
+    if sig != PSD_SIGNATURE {
+        fail .InvalidSignature { found: sig }
+    }
+    let ver_raw: u16 = std.bytes.load_u16_be(data, 4u64)
+    let .Some(version) = PsdVersion.from_u16(ver_raw) else {
+        fail .InvalidVersion { version: ver_raw }
+    }
+    // Bytes 6..12: 6 reserved zero bytes
+    if data[6u64] != 0u8 || data[7u64] != 0u8 || data[8u64] != 0u8
+        || data[9u64] != 0u8 || data[10u64] != 0u8 || data[11u64] != 0u8
+    {
+        fail .InvalidReserved
+    }
+    let channel_count: u16 = std.bytes.load_u16_be(data, 12u64)
+    if channel_count == 0u16 || channel_count > PSD_MAX_CHANNELS {
+        fail .InvalidChannelCount { channel_count }
+    }
+    let height: u32 = std.bytes.load_u32_be(data, 14u64)
+    let width: u32 = std.bytes.load_u32_be(data, 18u64)
+    let max_dim: u32 = if version.is_psb() { PSB_MAX_DIMENSION } else { PSD_MAX_DIMENSION }
+    if width == 0u32 || height == 0u32 || width > max_dim || height > max_dim {
+        fail .InvalidDimensions { width, height }
+    }
+    let depth_raw: u16 = std.bytes.load_u16_be(data, 22u64)
+    let .Some(depth) = PsdDepth.from_u16(depth_raw) else {
+        fail .InvalidDepth { depth: depth_raw }
+    }
+    let cm_raw: u16 = std.bytes.load_u16_be(data, 24u64)
+    let .Some(color_mode) = ColorMode.from_u16(cm_raw) else {
+        fail .InvalidColorMode { color_mode: cm_raw }
+    }
+    PsdHeader {
+        version,
+        channel_count,
+        height,
+        width,
+        depth,
+        color_mode,
+    }
+}
+
+/// Serialize a 26-byte PSD/PSB header into `dst[0..26]`.
+pub fn PsdHeader.write_into(h: PsdHeader, mut dst: [u8]) fails { PsdError } {
+    if dst.len() < PSD_HEADER_LEN {
+        fail .BufferTooSmall { needed: PSD_HEADER_LEN, available: dst.len() }
+    }
+    std.bytes.store_u32_be_slice(mut dst, 0u64, PSD_SIGNATURE)
+    std.bytes.store_u16_be_slice(mut dst, 4u64, h.version.to_u16())
+    dst[6u64] = 0u8
+    dst[7u64] = 0u8
+    dst[8u64] = 0u8
+    dst[9u64] = 0u8
+    dst[10u64] = 0u8
+    dst[11u64] = 0u8
+    std.bytes.store_u16_be_slice(mut dst, 12u64, h.channel_count)
+    std.bytes.store_u32_be_slice(mut dst, 14u64, h.height)
+    std.bytes.store_u32_be_slice(mut dst, 18u64, h.width)
+    std.bytes.store_u16_be_slice(mut dst, 22u64, h.depth.to_u16())
+    std.bytes.store_u16_be_slice(mut dst, 24u64, h.color_mode.to_u16())
+}
+
+/// Parsed Image Resource `1005` (`ResolutionInfo`, 16 bytes).
+@derive(Copy, Eq, Show)
+pub struct ResolutionInfo {
+    /// Horizontal resolution in pixels/inch as 16.16 fixed-point unsigned integer.
+    pub h_res_fixed: u32
+    /// `1` = pixels/inch, `2` = pixels/cm.
+    pub h_res_unit: u16
+    /// Display width unit (`1=in, 2=cm, 3=pt, 4=picas, 5=columns`).
+    pub width_unit: u16
+    /// Vertical resolution in pixels/inch as 16.16 fixed-point unsigned integer.
+    pub v_res_fixed: u32
+    /// `1` = pixels/inch, `2` = pixels/cm.
+    pub v_res_unit: u16
+    /// Display height unit.
+    pub height_unit: u16
+}
+
+/// Parse a 16-byte `ResolutionInfo` payload (Image Resource ID `1005`).
+pub fn ResolutionInfo.parse(data: [u8]) -> ResolutionInfo fails { PsdError } {
+    if data.len() < 16u64 {
+        fail .Truncated { needed: 16u64, available: data.len() }
+    }
+    ResolutionInfo {
+        h_res_fixed: std.bytes.load_u32_be(data, 0u64),
+        h_res_unit: std.bytes.load_u16_be(data, 4u64),
+        width_unit: std.bytes.load_u16_be(data, 6u64),
+        v_res_fixed: std.bytes.load_u32_be(data, 8u64),
+        v_res_unit: std.bytes.load_u16_be(data, 12u64),
+        height_unit: std.bytes.load_u16_be(data, 14u64),
+    }
+}
+
+/// Integer horizontal DPI (`h_res_fixed >> 16`).
+@inline(always)
+pub fn ResolutionInfo.h_dpi(r: ResolutionInfo) -> u16 {
+    (r.h_res_fixed >> 16u32).to_u16()
+}
+
+/// Integer vertical DPI (`v_res_fixed >> 16`).
+@inline(always)
+pub fn ResolutionInfo.v_dpi(r: ResolutionInfo) -> u16 {
+    (r.v_res_fixed >> 16u32).to_u16()
+}
+
+/// One Channel Information entry from a Layer Record (6 bytes in PSD, 10 bytes in PSB).
+@derive(Copy, Eq, Show)
+pub struct ChannelInfo {
+    /// Decoded channel identifier (`Red`, `Green`, `Blue`, `TransparencyMask`, etc.).
+    pub channel_id: ChannelId
+    /// Raw signed 16-bit channel ID from the file.
+    pub raw_id: i16
+    /// Total byte length of this channel's image data (including the 2-byte compression ID).
+    pub data_len: u64
+}
+
+/// Decoded Global Layer Mask Info (13+ bytes when present in Layer & Mask section).
+@derive(Copy, Eq, Show)
+pub struct GlobalLayerMaskInfo {
+    pub overlay_color_space: u16
+    pub color_components: [u16; 4]
+    pub opacity: u16
+    pub kind: u8
+}
+
+/// Parse Global Layer Mask Info payload (excludes the 4-byte length prefix).
+pub fn GlobalLayerMaskInfo.parse(data: [u8]) -> GlobalLayerMaskInfo fails { PsdError } {
+    if data.len() < 13u64 {
+        fail .Truncated { needed: 13u64, available: data.len() }
+    }
+    GlobalLayerMaskInfo {
+        overlay_color_space: std.bytes.load_u16_be(data, 0u64),
+        color_components: [
+            std.bytes.load_u16_be(data, 2u64),
+            std.bytes.load_u16_be(data, 4u64),
+            std.bytes.load_u16_be(data, 6u64),
+            std.bytes.load_u16_be(data, 8u64),
+        ],
+        opacity: std.bytes.load_u16_be(data, 10u64),
+        kind: data[12u64],
+    }
+}
